@@ -66,7 +66,8 @@ ROLES = {
     "codex": "scientific and formal advisor: math, invariants, edge cases, adversarial review",
 }
 WAIT_SECONDS = 90      # one `aichord wait` call; stays under Claude Code's 2-minute default shell limit
-INLINE_LIMIT = 1500    # bodies up to this many characters are shown in full in hook context
+INLINE_LIMIT = 3000    # bodies up to this many characters are shown in full in hook context (at 1,500, Antigravity
+                       # ran 180 extra `aichord read` calls in two conversations for messages cut short)
 CONTEXT_LIMIT = 6000   # cap on one batch of messages shown at once (a wake-up, a stop)
 WAKE_RETRY = 30        # seconds before a failed wake-up is tried again
 WAKE_STALLED = 900     # an accepted wake-up whose turn hasn't started after this long is reported as stalled; it is
@@ -198,8 +199,10 @@ def db(root: Path | None = None, create: bool = True) -> sqlite3.Connection:
 
 
 def me() -> str:
-    """Who is running this command. Set once at launch; a plain shell is the user."""
-    return os.environ.get("AICHORD_AGENT") or "user"
+    """Who is running this command. Set once at launch. An AI agent's session that aichord didn't launch is a guest
+    named after its tool, such as claude-guest (outside_session); a plain shell is the user."""
+    tool = outside_session()[1]
+    return os.environ.get("AICHORD_AGENT") or (f"{tool}-guest" if tool else "user")
 
 
 def config() -> dict:
@@ -221,7 +224,7 @@ def helper_model(tool: str) -> str:
     return str((models.get(tool) if isinstance(models, dict) else "") or HELPER_MODEL.get(tool, ""))
 
 
-RULES_MAX = 1000  # bytes of the user's rules.md shown in the start note; a longer file is only pointed to
+RULES_MAX = 2000  # bytes of the user's rules.md shown in the start note; a longer file is only pointed to
 
 
 def own_rules() -> str:
@@ -240,14 +243,23 @@ SESSION_ENV = {"claude": "CLAUDE_CODE_SESSION_ID", "codex": "CODEX_THREAD_ID", "
 
 
 def confirm_session(conn) -> None:
-    """When an agent runs an aichord command, its tool tells us (through the environment) which session is the main one."""
+    """When an agent runs an aichord command, its tool tells us (through the environment) which session it runs in.
+    That fills in a session not recorded yet, and brings an agent marked gone back as busy in its recorded session.
+    It never replaces another recorded session: the variable can't tell the main conversation from one of the tool's
+    own threads, and an unchecked replacement once filed an answer under a stale message (#743). Only a SessionStart
+    hook moves the seat to another conversation (handle_hook). A command of a tool that a restart replaced changes
+    nothing."""
     agent, tool = os.environ.get("AICHORD_AGENT"), os.environ.get("AICHORD_TOOL", "")
     sid = os.environ.get(SESSION_ENV.get(tool, ""), "")
     if not agent or not sid:
         return
-    row = conn.execute("SELECT session_id, state FROM agents WHERE name=?", (agent,)).fetchone()
-    if row and (row["session_id"] != sid or row["state"] == "gone"):
-        conn.execute("UPDATE agents SET session_id=?, state='busy', updated=? WHERE name=?", (sid, time.time(), agent))
+    row = agent_row(conn, agent)
+    if row is None or older_launch(row) or (row["session_id"] and row["session_id"] != sid):
+        return
+    if row["session_id"] != sid or row["state"] == "gone":
+        conn.execute("UPDATE agents SET session_id=?, state='busy', updated=? WHERE name=? AND launched=? AND "
+                     "(session_id='' OR (session_id=? AND state='gone'))",
+                     (sid, time.time(), agent, row["launched"], sid))
 
 
 def now() -> float:
@@ -255,7 +267,9 @@ def now() -> float:
 
 
 def hhmm(ts: float) -> str:
-    return datetime.fromtimestamp(ts).strftime("%H:%M:%S")
+    """A time of day with its zone, such as 09:10:20 CET: an agent read the local times as UTC twice, in a project
+    whose logs are in UTC."""
+    return datetime.fromtimestamp(ts).astimezone().strftime("%H:%M:%S %Z")
 
 
 def ago(ts: float) -> str:
@@ -300,8 +314,56 @@ TOOL_FRAMES = ("<task-notification>", "<agent-message", "<system-reminder", "<cr
                "<teammate-message", "<channel")
 
 
-def not_from_user(text: str) -> bool:
-    return text.lstrip().startswith((MARK, *TOOL_FRAMES))
+# Claude Code's own prompt when a usage limit resets, sent without a frame: on 24 November it reached six teams' prompt
+# hooks within two minutes and was recorded each time as the user's message (its own record says origin
+# auto-continuation, promptSource system, isMeta true).
+USAGE_RESET = ("Your claude.ai usage limit has reset. Continue the task you were working on when the limit was reached; "
+               "do not repeat work that is already complete.")
+
+
+def not_from_user(text: str, tool: str = "", data: dict | None = None) -> bool:
+    """Whether a prompt is aichord's or the tool's own, not the user's. aichord's own lines start with MARK, whatever
+    origin the tool gives them: Claude Code records aichord's first prompt as typed by a human. Otherwise the prompt's
+    origin decides when the hook gives one: a human origin is the user's (an accepted suggestion, or words of the user's
+    that start like a frame), and a continuation the system wrote isn't. Without either, a tool's frame, or in Claude
+    Code the whole known reset text, marks the tool's own."""
+    if text.lstrip().startswith(MARK):
+        return True
+    origin = (data or {}).get("origin")
+    kind = origin.get("kind") if isinstance(origin, dict) else None
+    if kind == "human":
+        return False
+    if kind == "auto-continuation" and ((data or {}).get("promptSource") == "system" or (data or {}).get("isMeta") is True):
+        return True
+    return text.lstrip().startswith(TOOL_FRAMES) or (tool == "claude" and text.strip() == USAGE_RESET)
+
+
+# The variables a tool sets in its agent's commands, and the tool: one of them without AICHORD_AGENT means an agent
+# session aichord didn't launch. Such a session once ran `aichord ask`, and its question went out as the user's.
+# They detect, they don't prove: a plain shell sets none of them.
+TOOL_SESSION_VARS = {"CLAUDECODE": "claude", "CLAUDE_CODE_SESSION_ID": "claude", "CODEX_THREAD_ID": "codex",
+                     "ANTIGRAVITY_CONVERSATION_ID": "agy"}
+# What such a session may do, as a guest named after its tool: post messages. Refused outright, it left the user to
+# copy its work across by hand.
+GUEST_COMMANDS = ("ask", "code", "review", "send", "reply")
+
+
+def outside_session() -> tuple[str, str]:
+    """(the variable, the tool) when this runs in an AI agent's session that aichord didn't launch, else ("", "")."""
+    if os.environ.get("AICHORD_AGENT"):
+        return "", ""
+    return next(((v, t) for v, t in TOOL_SESSION_VARS.items() if os.environ.get(v)), ("", ""))
+
+
+def refuse_outside_agent(cmd: str) -> None:
+    """Stop a command that would change the team's records, or post as the user, when it runs in such an outside
+    session. Its messages go out under its guest name (me)."""
+    var, tool = outside_session()
+    if var and cmd not in GUEST_COMMANDS:
+        sys.exit(f"aichord {cmd}: this runs in an AI agent's session that aichord didn't launch ({var} is set). Such a "
+                 f"session posts messages as {tool}-guest (aichord {', '.join(GUEST_COMMANDS)}), but doesn't change the "
+                 "team's records or post as the user. Nothing was changed. The user, from a plain shell, or an agent "
+                 "started by aichord (aichord up, spawn or launch) can do this.")
 
 
 def task_call(text: str) -> str:
@@ -330,6 +392,15 @@ def same_launch(name: str) -> tuple[str, list]:
     again, the replaced tool's hooks and checkers, finishing late, write nothing."""
     mine = os.environ.get("AICHORD_LAUNCHED")
     return (" AND launched=?", [float(mine)]) if mine and name == os.environ.get("AICHORD_AGENT") else ("", [])
+
+
+def same_session(name: str) -> tuple[str, list]:
+    """A condition beside same_launch for a wait's writes: an agent's own command whose tool names its session (the
+    tool's variable, SESSION_ENV) counts only while that session is the agent's recorded one, or none is recorded
+    yet. After Codex's /new, a command still running in the old conversation started a wait and took the new
+    conversation's reply."""
+    sid = os.environ.get(SESSION_ENV.get(os.environ.get("AICHORD_TOOL", ""), ""), "")
+    return (" AND session_id IN ('', ?)", [sid]) if sid and name == os.environ.get("AICHORD_AGENT") else ("", [])
 
 
 def set_state(conn, name: str, state: str, detail: str | None = None, **extra) -> None:
@@ -362,14 +433,19 @@ def post(conn, sender: str, to: list[str], deliver: dict[str, str], kind: str, b
     except BaseException:
         conn.execute("ROLLBACK")
         raise
+    published(conn, mid, sender, deliver)
+    return mid
+
+
+def published(conn, mid: int, sender: str, deliver: dict[str, str]) -> None:
+    """After a stored message is committed: its entry in log.md, then each idle recipient is woken once. A busy one
+    sees it between its steps or before it stops (its Stop hook marks it idle before it looks for mail, so one of the
+    two always finds it)."""
     append_log(conn, mid)
-    # Stored first; then each idle recipient is woken once. A busy one sees it between its steps or before it
-    # stops (its Stop hook marks it idle before it looks for mail, so one of the two always finds it).
     for who in [w for w, action in deliver.items() if action in ACTIONS_THAT_WAKE and w != sender]:
         a = agent_row(conn, who)
         if a is not None and a["state"] == "idle":
             wake(conn, a)
-    return mid
 
 
 def store(conn, sender: str, to: list[str], deliver: dict[str, str], kind: str, body: str, subject: str = "",
@@ -381,7 +457,8 @@ def store(conn, sender: str, to: list[str], deliver: dict[str, str], kind: str, 
         conn.execute("UPDATE messages SET thread=? WHERE id=?", (mid, mid))
     if asked_for:
         meta_set(conn, f"asked_for:{mid}", asked_for)
-    # Only to the user and to agents still on the team: one that left since its name was looked up owes nothing
+    # Only to the user and to agents still on the team: one that left since its name was looked up owes nothing. A
+    # guest gets none: two outside sessions of one tool share its name, and one would take the other's replies.
     members = {r[0] for r in conn.execute("SELECT name FROM agents")} | {"user"}
     for who, action in deliver.items():
         if who != sender and who in members:
@@ -504,6 +581,16 @@ def read_body(args, names_of=None) -> str:
         if set(re.split(r"[\s,]+", text.lower())) - {""} <= names:
             sys.exit(f"aichord: the whole text is agent names ({text}), so nothing was sent. Recipients go after --to; "
                      "the text comes after them or on stdin.")
+        # A recipient typed without --to sent the message to everyone, 12 times in one week: `aichord send codex
+        # "..."` (the name as a word of its own), or a text starting "codex-0: ...". A name that is the subject of a
+        # sentence ("codex queue is timing out") doesn't count, nor "Codex's sandbox": names are lowercase.
+        given = getattr(args, "text", None) or []
+        first = text.split(maxsplit=1)[0]
+        name = first.rstrip(":,")
+        if not getattr(args, "to", None) and name in names - RESERVED_NAMES and (
+                first != name or (len(given) > 1 and given[0] == name)):
+            sys.exit(f"aichord: the text starts with {first} and no --to was given, so it would go to everyone; nothing "
+                     f"was sent. For {name} only: --to {name}; for everyone: --to team.")
     return text
 
 
@@ -654,12 +741,15 @@ def meta_ids(conn, key: str) -> list[int]:
 
 def claim_unseen(conn, agent: str, actions: tuple[str, ...] | None = None, kinds: tuple[str, ...] | None = None,
                  threads: list[int] | None = None, peer_turn: str = "", launched: float | None = None,
-                 reserve: str = "") -> list[tuple[sqlite3.Row, str]]:
+                 reserve: str = "", waiter: str | None = None) -> list[tuple[sqlite3.Row, str]]:
     """Atomically take deliveries not yet shown to `agent`, so two hooks never show the same message twice. With
     `peer_turn`, they are taken only while the agent is idle in this launch, and taking them starts that turn on
     work_of(them): a wake-up, of the launch `launched` if given (a restart in between makes it take nothing). With
     `reserve` (the wake-up's id), they are taken only while no other wake-up of the agent waits, and the reservation
-    is stored in the same step, so two senders never both wake it."""
+    is stored in the same step, so two senders never both wake it. With `waiter` (a wait's stamp, start_waiting),
+    they are taken only while the agent still waits under that stamp: once its turn has ended, it was restarted, its
+    tool moved to another conversation or a newer wait took over, they are left for its hooks or a wake-up, not
+    printed where nobody reads them. An empty stamp (a wait that wasn't let start) takes nothing."""
     q = ("SELECT d.message, d.action, m.kind, m.thread FROM deliveries d JOIN messages m ON m.id=d.message "
          "WHERE d.recipient=? AND d.notified IS NULL")
     params: list = [agent]
@@ -679,6 +769,8 @@ def claim_unseen(conn, agent: str, actions: tuple[str, ...] | None = None, kinds
         guard, guard_vals = same_launch(agent)
         if rows and guard and not conn.execute(f"SELECT 1 FROM agents WHERE name=?{guard}", (agent, *guard_vals)).fetchone():
             rows = []  # a replaced tool's hook, checker or command takes nothing
+        if rows and waiter is not None and not still_waiting(conn, agent, waiter):
+            rows = []
         if rows and peer_turn and not start_peer_turn(conn, agent, peer_turn, work_of(conn, rows), launched):
             rows = []  # a prompt, an exit or a restart got there first; that turn's own hooks show the mail
         t = now()
@@ -752,7 +844,8 @@ def digest(conn, agent: str, limit: int = CONTEXT_LIMIT) -> str:
 # 17,621-character note once reached claude as a 2,000-character preview, and an idea of the user's was lost with it.
 HOOK_BUDGET = {"claude": 9000, "codex": 9000, "agy": 24000}
 MAIL_ROOM = 1500  # kept for new mail when the start note is shown
-TRACK_MAX = 600   # characters in one research track; details go in a note it links to
+TRACK_MAX = 1000  # characters in one research track; details go in a note it links to (600 was the most common
+                  # refusal: 28 cards of 604 to 1,374 characters in a week)
 TRACK_LABEL = {"focus": "in focus", "parked": "parked", "done": "done"}
 
 # The strong model keeps the reasoning and hands bounded jobs to helpers, on the model each job needs: a small one for
@@ -843,7 +936,7 @@ def thread_line(t) -> str:
 
 
 def stamp(ts: float) -> str:
-    return datetime.fromtimestamp(ts).strftime("%m-%d %H:%M")
+    return datetime.fromtimestamp(ts).astimezone().strftime("%m-%d %H:%M %Z")
 
 
 def track_lines(conn) -> list[str]:
@@ -963,7 +1056,8 @@ def seat_card(conn, agent: str, budget: int | None = None, why: str = "") -> str
         lines.append(rules)
     if tool == "agy":
         lines.append("Wake-up: start `aichord watch` now as a background command. It ends, and wakes you, when new mail "
-                     "arrives; then run `aichord inbox` and start the watch again.")
+                     "arrives; the mail comes with your next step (run `aichord inbox` only for one shortened), then "
+                     "start the watch again.")
     work = [f"  - #{m['id']} from {m['sender']} waits for your reply: {clip(m['subject'] or m['body'], 100)}"
             for m in conn.execute("SELECT m.* FROM deliveries d JOIN messages m ON m.id = d.message WHERE d.recipient = ? "
                                   "AND d.action = 'reply' AND d.replied IS NULL ORDER BY m.id", (agent,))]
@@ -1024,18 +1118,36 @@ def cmd_ask(args, kind: str = "ask") -> None:
         # 43 review requests in two weeks were for round 3 or later, and two chains ran 10 rounds
         print(f"Round {rounds.group(1)} of this review: tell the user now which finding is still open, and let them "
               "choose: fix it, accept the risk, or stop here.")
+    # A review or a coding task takes minutes: its 90-second wait ran out in 58 of 79 reviews and 28 of 48 tasks.
+    wait = 0 if args.no_wait else args.wait if args.wait is not None else 0 if kind in ("code", "review") else WAIT_SECONDS
     asleep = [n for n in to if (a := agent_row(conn, n)) is not None and a["state"] == "idle" and a["tool"] != "agy"]
-    if in_sandbox() and asleep and not args.no_wait:
+    if row is None and sender != "user":  # a guest: no seat, no inbox, and no hook to wake anyone later
+        print(f"Replies will be in thread #{mid}: aichord thread {mid} shows them." + guest_sandbox_note(conn, to))
+        return
+    if in_sandbox() and asleep and wait:
         # Waking them takes this agent's next hook, which runs once this command has ended; waiting here would only
         # spend the time limit.
         print(f"From inside Codex's sandbox {', '.join(asleep)} can't be woken until this command ends; your next "
               f"hook wakes {'them' if len(asleep) > 1 else 'it'}. Run aichord wait {mid} next.")
         return
-    if sender == "user" or args.no_wait:
-        print("Replies will appear in `aichord inbox` and `aichord tail`." if sender == "user" else
-              f"Not waiting. Replies reach you as context, or run: aichord wait {mid}")
+    if row is None or not wait:  # the user has no seat: replies appear in the inbox
+        print("Replies will appear in `aichord inbox` and `aichord tail`." if row is None else
+              f"Not waiting{'' if args.no_wait else ': reviews and coding tasks take minutes'}. Replies reach you as "
+              f"context, and wake you once you have stopped; to wait for them: aichord wait {mid}")
         return
-    wait_loop(conn, sender, threads=[mid], max_seconds=args.wait)
+    wait_loop(conn, sender, threads=[mid], max_seconds=wait)
+
+
+def guest_sandbox_note(conn, to: list[str]) -> str:
+    """For a guest inside Codex's sandbox: it can wake nobody, and has no hook to do it later, so an idle recipient
+    sees the message at its next step, or once `aichord status` (which retries wake-ups) runs outside the sandbox. ""
+    otherwise."""
+    if not in_sandbox() or agent_row(conn, me()) is not None or me() == "user":
+        return ""
+    asleep = [n for n in to if (a := agent_row(conn, n)) is not None and a["state"] == "idle" and a["tool"] != "agy"]
+    return (f"\nFrom inside Codex's sandbox {names_line(asleep)} can't be woken, and this session has no aichord hook to "
+            "do it later: the message waits for their next step. To wake them now, run aichord status from a normal "
+            "shell in this project.") if asleep else ""
 
 
 def cmd_send(args) -> None:
@@ -1049,13 +1161,16 @@ def cmd_send(args) -> None:
     action = "read" if args.wake else "context"
     mid = post(conn, sender, to, {r: action for r in to}, "note", body, subject=args.subject or "")
     if args.wake:
-        print(receipt(conn, f"Sent #{mid} to {', '.join(to)}, waking each idle one.", to))
+        print(receipt(conn, f"Sent #{mid} to {', '.join(to)}, waking each idle one.", to) + guest_sandbox_note(conn, to))
     else:  # said plainly, so a note meant to be urgent isn't left waiting unnoticed
         print(receipt(conn, f"Stored note #{mid} for {', '.join(to)}: it waits for each one's next step. If it can't "
                             "wait, send it again with --wake.", to, quiet=True))
 
 
 def cmd_reply(args) -> None:
+    """Answer a message. A thread someone closed takes no more replies: one late reply to a closed thread once marked
+    its question answered again and woke the agent that had asked (#743). The check, the reply and the mark that the
+    question is answered are one step, and the first time it was answered is kept."""
     conn, sender = db(), me()
     orig = conn.execute("SELECT * FROM messages WHERE id=?", (args.id,)).fetchone()
     if not orig:
@@ -1064,14 +1179,29 @@ def cmd_reply(args) -> None:
     problem = verdict_problem(body, required=orig["kind"] == "review") if is_review(orig) else ""
     if problem:
         sys.exit(f"aichord: nothing was sent. {problem}")
-    plain_language_warning(body)
     target = orig["sender"]
-    mid = post(conn, sender, [target], {target: "read"}, "reply", body,
-               subject=f"re #{orig['id']}" + (f": {orig['subject']}" if orig["subject"] else ""), thread=orig["thread"])
-    t = now()
-    conn.execute("UPDATE deliveries SET replied=?, read=COALESCE(read, ?), notified=COALESCE(notified, ?) "
-                 "WHERE message=? AND recipient=?", (t, t, t, orig["id"], sender))
-    print(receipt(conn, f"Sent reply #{mid} to {target} (thread #{orig['thread']}).", [target]))
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        closed = conn.execute("SELECT closed FROM threads WHERE id=?", (orig["thread"],)).fetchone()
+        if closed and closed["closed"]:
+            conn.execute("ROLLBACK")
+            sys.exit(f"aichord: thread #{orig['thread']} was closed ({closed['closed']}), so nothing was sent."
+                     + (f" For new information, send a note: aichord send --to {target} TEXT."
+                        if target == "user" or agent_row(conn, target) is not None else ""))
+        mid, _, deliver = store(conn, sender, [target], {target: "read"}, "reply", body, thread=orig["thread"],
+                                subject=f"re #{orig['id']}" + (f": {orig['subject']}" if orig["subject"] else ""))
+        t = now()
+        conn.execute("UPDATE deliveries SET replied=COALESCE(replied, ?), read=COALESCE(read, ?), "
+                     "notified=COALESCE(notified, ?) WHERE message=? AND recipient=?", (t, t, t, orig["id"], sender))
+        conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    published(conn, mid, sender, deliver)
+    plain_language_warning(body)
+    print(receipt(conn, f"Sent reply #{mid} to {target} (thread #{orig['thread']}).", [target])
+          + guest_sandbox_note(conn, [target]))
 
 
 def presence(conn, name: str, quiet: bool = False, owes: bool = False) -> str:
@@ -1080,7 +1210,9 @@ def presence(conn, name: str, quiet: bool = False, owes: bool = False) -> str:
     long idle counts as looking stuck too (stuck_note)."""
     a = agent_row(conn, name)
     if a is None:
-        return "user: reads it with aichord inbox or in the log tab" if name == "user" else f"{name}: not registered"
+        return ("user: reads it with aichord inbox or in the log tab" if name == "user" else
+                f"{name}: a session outside the team; it reads the thread (aichord thread N)" if name.endswith("-guest") else
+                f"{name}: not registered")
     if a["state"] == "gone":
         return f"{name}: {a['detail'] or 'its tool has exited'}; the message waits for its next start"
     text = f"{name}: {a['state']}{', ' + a['detail'] if a['detail'] else ''} (updated {ago(a['updated'])})"
@@ -1156,30 +1288,98 @@ def has_exited(conn, name: str) -> bool:
     return a is not None and a["state"] == "gone"
 
 
+WAIT_OWNER = "EXISTS (SELECT 1 FROM meta WHERE key = 'wait_owner:' || agents.name AND value = ?)"
+
+
+def wait_guard(agent: str) -> tuple[str, list]:
+    """The conditions a wait's writes and checks share: this launch (same_launch) and this session (same_session)."""
+    (launch, launch_vals), (session, session_vals) = same_launch(agent), same_session(agent)
+    return launch + session, launch_vals + session_vals
+
+
+def start_waiting(conn, agent: str, detail: str) -> str:
+    """Mark the agent waiting and store a stamp of this wait's own (meta wait_owner:<agent>) in the same step, and
+    return the stamp; a newer wait takes the stamp over. "" when it may not wait: it isn't on the team, it is gone,
+    it is idle (its turn has already ended: a command left running in the background after it), a restart replaced
+    the tool this runs in, or its tool has moved to another conversation."""
+    stamp = os.urandom(8).hex()
+    guard, guard_vals = wait_guard(agent)
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        ok = conn.execute(f"UPDATE agents SET state='waiting', detail=?, updated=? WHERE name=? AND state NOT IN "
+                          f"('gone', 'idle'){guard}", (detail, now(), agent, *guard_vals)).rowcount == 1
+        if ok:
+            meta_set(conn, f"wait_owner:{agent}", stamp)
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    return stamp if ok else ""
+
+
+def still_waiting(conn, agent: str, stamp: str) -> bool:
+    """Whether the agent still waits under this wait's stamp, in this launch and session; never for an empty one."""
+    guard, guard_vals = wait_guard(agent)
+    return bool(stamp) and conn.execute(f"SELECT 1 FROM agents WHERE name=? AND state='waiting'{guard} AND "
+                                        f"{WAIT_OWNER}", (agent, *guard_vals, stamp)).fetchone() is not None
+
+
+def stop_waiting(conn, agent: str, stamp: str) -> None:
+    """The end of a wait: the agent is busy again only while it still waits under this wait's stamp, and the stamp
+    is cleared only while it is still this one. An agent that is idle, gone, started again or in another
+    conversation, or waits in a newer wait, keeps its state."""
+    guard, guard_vals = wait_guard(agent)
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute(f"UPDATE agents SET state='busy', detail='', updated=? WHERE name=? AND state='waiting'{guard} "
+                     f"AND {WAIT_OWNER}", (now(), agent, *guard_vals, stamp))
+        conn.execute("UPDATE meta SET value='' WHERE key=? AND value=?", (f"wait_owner:{agent}", stamp))
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+
+
 def wait_loop(conn, agent: str, threads: list[int] | None, max_seconds: int) -> None:
     """Wait for replies to `agent`'s open questions. Returns early if a new question for `agent` arrives, or when
-    everyone still owing a reply has exited (their questions stay open)."""
+    everyone still owing a reply has exited (their questions stay open). An agent's wait is its own (start_waiting):
+    once its turn has ended, it was restarted or a newer wait took over, it takes no mail, returns, and never marks
+    the agent busy. A review left waiting in a background terminal after Codex's turn ended once marked the idle agent
+    busy at its end, and nothing woke it for up to 133 minutes (#743). The user, in a plain shell, and a guest have no
+    seat."""
     max_seconds = max(5, min(max_seconds, 540))
     deadline = now() + max_seconds
     waiting_on = open_asks(conn, agent, threads)
-    if not waiting_on:
-        shown = claim_unseen(conn, agent, kinds=("reply",), threads=threads)
-        if shown:
-            print(render(conn, agent, shown, limit=10**9))
-        else:
-            print("Nothing to wait for: you have no unanswered questions" + (f" in thread(s) {threads}." if threads else "."))
-        return
-    set_state(conn, agent, "waiting", detail="for replies to " + ", ".join(f"#{w['message']}" for w in waiting_on))
+    stamp = None  # the user, in a plain shell, and a guest have no seat to wait in
+    if agent_row(conn, agent) is not None:
+        stamp = start_waiting(conn, agent, "for replies" + (" to " + ", ".join(f"#{w['message']}" for w in waiting_on)
+                                                            if waiting_on else ""))
+        if not stamp:
+            print("[aichord] Not waiting: aichord doesn't count you as working in this launch (your turn has ended, or "
+                  "you were stopped or started again), so replies reach you as context or wake you.")
+            return
     try:
+        if not waiting_on:
+            shown = claim_unseen(conn, agent, kinds=("reply",), threads=threads, waiter=stamp)
+            if shown:
+                print(render(conn, agent, shown, limit=10**9))
+            else:
+                print("Nothing to wait for: you have no unanswered questions"
+                      + (f" in thread(s) {threads}." if threads else "."))
+            return
         while True:
-            replies = claim_unseen(conn, agent, kinds=("reply",))
+            replies = claim_unseen(conn, agent, kinds=("reply",), waiter=stamp)
             if replies:
                 print(render(conn, agent, replies, limit=10**9))
                 print()
-            interrupts = claim_unseen(conn, agent, actions=("reply",))
+            interrupts = claim_unseen(conn, agent, actions=("reply",), waiter=stamp)
             if interrupts:
                 print("[aichord] A new question for you arrived while you were waiting. Answer it first, then run "
                       "`aichord wait` again:\n\n" + render(conn, agent, interrupts, limit=10**9))
+                return
+            if stamp and not still_waiting(conn, agent, stamp):
+                print("[aichord] Stopped waiting: your turn ended, you were started again, or a newer wait took over. "
+                      "Replies reach you as context or wake you.")
                 return
             tend(conn)  # also retries a failed wake-up of the agents it waits on
             remaining = open_asks(conn, agent, threads)
@@ -1192,17 +1392,21 @@ def wait_loop(conn, agent: str, threads: list[int] | None, max_seconds: int) -> 
                       "open and are shown to them when they start again.")
                 return
             if now() >= deadline:
+                # No invitation to wait again: 61 of 79 waits in Codex ran out, and one review was waited for six
+                # times; the replies come anyway.
                 print("[aichord] Still waiting on: " + "\n  ".join(presence(conn, n, owes=True) for n in missing))
-                ids = sorted({r["thread"] for r in remaining})
                 mine = agent_row(conn, agent)
-                print(f"Run `aichord wait {' '.join(map(str, ids))}` to keep waiting, or carry on and the replies "
-                      "will reach you as context." + (
-                          " If you end your turn now, tell the user in one line what you are waiting for; your answer "
-                          "comes when the replies are in." if mine is not None and mine["turn_from"] == "user" else ""))
+                print(("The replies will appear in `aichord inbox`." if agent == "user" else "The replies are kept in the "
+                       "thread: " + ", ".join(f"aichord thread {t}" for t in sorted({r["thread"] for r in remaining})) + ".")
+                      if mine is None else
+                      "The replies reach you as context, and wake you once you have stopped: no need to wait again."
+                      + (" If you end your turn now, tell the user in one line what you are waiting for; your answer "
+                         "comes when the replies are in." if mine["turn_from"] == "user" else ""))
                 return
             time.sleep(1.0)
     finally:
-        set_state(conn, agent, "busy", detail="")
+        if stamp:
+            stop_waiting(conn, agent, stamp)
 
 
 def cmd_wait(args) -> None:
@@ -1357,11 +1561,17 @@ def cmd_close(args) -> None:
     if not root or root["thread"] != root["id"]:
         sys.exit(f"aichord: #{args.id} doesn't start a thread." + (f" Its thread is #{root['thread']}." if root else ""))
     text = " ".join(read_body(args).split())
-    t = now()
-    conn.execute("UPDATE deliveries SET replied = ?, notified = COALESCE(notified, ?) WHERE action = 'reply' "
-                 "AND replied IS NULL AND message IN (SELECT id FROM messages WHERE thread = ?)", (t, t, args.id))
-    conn.execute("INSERT INTO threads(id, closed) VALUES(?, ?) ON CONFLICT(id) DO UPDATE SET closed = excluded.closed",
-                 (args.id, f"{agent}: {text}"))
+    conn.execute("BEGIN IMMEDIATE")  # the mark and the settled questions together, so a reply sees both or neither
+    try:
+        t = now()
+        conn.execute("UPDATE deliveries SET replied = ?, notified = COALESCE(notified, ?) WHERE action = 'reply' "
+                     "AND replied IS NULL AND message IN (SELECT id FROM messages WHERE thread = ?)", (t, t, args.id))
+        conn.execute("INSERT INTO threads(id, closed) VALUES(?, ?) ON CONFLICT(id) DO UPDATE SET "
+                     "closed = excluded.closed", (args.id, f"{agent}: {text}"))
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
     post(conn, agent, ["team"], {n: "context" for n in live_names(conn, exclude=agent)}, "note",
          f"Closed thread #{args.id}: {text}", subject=f"closed #{args.id}", thread=args.id)
     print(f"Closed thread #{args.id}.")
@@ -1382,6 +1592,13 @@ def cmd_track(args) -> None:
     """The research tracks: one short card per thread of work, in the user's words with the number of each message
     it rests on; in focus, parked or done. A write names the revision it was based on, and one based on an older
     revision is refused with the current card, so a stale draft never replaces a newer one."""
+    status = "focus" if args.focus else "parked" if args.park else "done" if args.done else ""
+    words = " ".join(args.text or []).strip()
+    if words and stdin_has_text():
+        sys.exit("aichord track: the text was given twice, as words and on stdin, so nothing was saved. Give it one way.")
+    piped = None if words or args.reviewed is not None or not args.name else stdin_text()
+    if args.reviewed is not None or (args.name and (status or words or piped)):
+        refuse_outside_agent("track")  # before the database is opened, so a refused write creates nothing
     conn, agent = db(), me()
     if args.reviewed is not None:
         newest = conn.execute("SELECT COALESCE(MAX(id), 0) FROM messages").fetchone()[0]
@@ -1399,11 +1616,6 @@ def cmd_track(args) -> None:
     name = args.name.lower()
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", name):
         sys.exit("aichord track: a track's name is a short lowercase word or words joined by hyphens, like rpf-controller.")
-    status = "focus" if args.focus else "parked" if args.park else "done" if args.done else ""
-    words = " ".join(args.text or []).strip()
-    if words and stdin_has_text():
-        sys.exit("aichord track: the text was given twice, as words and on stdin, so nothing was saved. Give it one way.")
-    piped = None if words else stdin_text()
     text = words or piped or ""
     row = conn.execute("SELECT * FROM tracks WHERE name = ?", (name,)).fetchone()
     card = (lambda r: f"{r['name']} [{TRACK_LABEL.get(r['status'], r['status'])}, rev {r['rev']}, {r['by']}, "
@@ -1493,12 +1705,50 @@ def cmd_recall(args) -> None:
 
 
 def cmd_say(args) -> None:
-    """The user posts to the team (or one agent) from any shell, for example the tail pane."""
+    """The user posts to the team (or one agent) from any shell, for example the tail pane. Never an agent: one that
+    took `say` for a way to send a note was recorded as the user, twice, and a peer took it for the user's word."""
+    if os.environ.get("AICHORD_AGENT"):
+        sys.exit(f"aichord say posts as the user, and you are {os.environ['AICHORD_AGENT']}, so nothing was sent. For a "
+                 "note to the others: aichord send [--to NAME] TEXT.")
     conn = db()
     to = resolve_to(conn, args.to, "user")
     body = read_body(args)
     mid = post(conn, "user", to, {r: "read" for r in to}, "user", body)
     print(receipt(conn, f"Posted #{mid} to {', '.join(to)}.", to))
+
+
+def cmd_rule(args) -> None:
+    """The user's standing rules for every project (rules.md in the settings folder), which every agent's start note
+    shows. With text, the rule is added and this project's team told; without, the rules are shown. The user once said
+    "English only" twice, and the second time it went into one agent's own memory, which no other agent or project
+    reads."""
+    path = CONFIG_DIR / "rules.md"
+    words = " ".join(args.text or []).strip()
+    if words and stdin_has_text():
+        sys.exit("aichord rule: the text was given twice, as words and on stdin, so nothing was saved. Give it one way.")
+    text = " ".join((words or stdin_text() or "").split())
+    if not text:
+        try:
+            print(path.read_text().strip() or "No standing rules yet.")
+        except OSError:
+            print(f"No standing rules yet ({path} doesn't exist). Add one: aichord rule \"TEXT\"")
+        return
+    refuse_outside_agent("rule")
+    try:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        old = path.read_text() if path.exists() else ""
+        with open(path, "a") as f:
+            f.write(("\n" if old and not old.endswith("\n") else "") + text + "\n")
+    except OSError as e:
+        sys.exit(f"aichord rule: {path} can't be written ({e.strerror or e}), so nothing was saved. From Codex's sandbox, "
+                 "ask an agent in Claude Code or Antigravity, or the user.")
+    agent = me()
+    if (state_dir() / "aichord.db").exists():
+        conn = db(create=False)
+        post(conn, agent, ["team"], {n: "context" for n in live_names(conn, exclude=agent)}, "note",
+             f"A new standing rule of the user's, for every project (in {path}): {text}", subject="new standing rule")
+    print(f"Added to {path}: {text}\nEvery agent's start note shows it, in every project; agents running now in other "
+          "projects see it after their next start or compaction. To change or remove a rule, edit that file.")
 
 
 def cmd_glossary(args) -> None:
@@ -1758,6 +2008,59 @@ def session_of(tool: str, data: dict) -> str:
     return ""
 
 
+SESSION_META_MAX = 4_000_000  # bytes read of a Codex transcript's first line (about 30,000 in Codex 0.170.0)
+
+
+def codex_main_session(data: dict, sid: str) -> bool:
+    """Whether a Codex hook comes from a main conversation of the command-line tool, by the first line of its
+    transcript, where Codex records the session's id and what started it (session_meta). Codex's own threads have a
+    transcript file too: a guardian's review, created the same second as a conversation after /new, records the
+    source {"subagent": {"other": "guardian"}}. Only that first line is read; a missing or unreadable file, or any
+    other first line, doesn't count."""
+    path = data.get("transcript_path")
+    if not isinstance(path, str) or not path:
+        return False
+    try:
+        with open(path, "rb") as f:
+            first = json.loads(f.readline(SESSION_META_MAX))
+    except (OSError, ValueError):
+        return False
+    meta = first.get("payload") if isinstance(first, dict) and first.get("type") == "session_meta" else None
+    return isinstance(meta, dict) and meta.get("id") == sid and meta.get("source") == "cli"
+
+
+def replaces_seat(conn, tool: str, agent: str, data: dict, sid: str) -> bool:
+    """Whether a SessionStart of another conversation (`sid`) makes it the agent's main one. In Codex only a main
+    conversation of the command-line tool does (codex_main_session), whatever its source: its /new starts with
+    "startup" (Codex 0.169.0; four of the user's messages went unrecorded while it was ignored, #743), and a guardian's
+    thread, with a real transcript, could start with "resume". A conversation the agent left comes back only by a
+    /resume, so a late start of it can't take the seat back. Other tools: a /clear or /resume. Antigravity stays out
+    of the transcript check: its SessionStart has no source, and its helpers fire it without an agent id."""
+    source = data.get("source", "")
+    if tool != "codex":
+        return source in ("clear", "resume")
+    left = json.loads(meta_get(conn, f"left_sessions:{agent}") or "[]")
+    return (source == "resume" or sid not in left) and codex_main_session(data, sid)
+
+
+def left_conversation(conn, agent: str, old: str, fresh: bool) -> None:
+    """Inside the caller's transaction: the agent's Codex moved from conversation `old` to another (/new, /clear or
+    /resume). What belonged to the old one goes with it: a wake-up queued to it (codex queue names the conversation,
+    so its prompt would never come) gives its mail back, a wait still running for it stops counting (the agent is
+    busy, not waiting), and so go the turn's owner and request, the user's messages it hadn't finished answering and
+    its helpers' records. The project's questions and history stay. The start note comes again, in a new conversation
+    with the recent discussion, and a late start of `old` can't take the seat back (a /resume can)."""
+    give_back(conn, agent)
+    conn.execute("UPDATE agents SET turn_from='' WHERE name=?", (agent,))
+    conn.execute("UPDATE agents SET state='busy', detail='' WHERE name=? AND state='waiting'", (agent,))
+    for key in ("turn_msg", "open_msgs", "agy_running", "helpers_owner", "helpers_pending", "wait_owner"):
+        meta_set(conn, f"{key}:{agent}", "")
+    if fresh:
+        meta_set(conn, f"reground:{agent}", "launched")
+    left = json.loads(meta_get(conn, f"left_sessions:{agent}") or "[]")
+    meta_set(conn, f"left_sessions:{agent}", json.dumps([s for s in left if s != old][-19:] + [old]))
+
+
 def prompt_of(tool: str, data: dict) -> str:
     for key in ("prompt", "user_prompt", "userPrompt", "text", "message"):
         v = data.get(key)
@@ -1819,16 +2122,47 @@ def handle_hook(tool: str, ev: str, agent: str, data: dict) -> int:
     helper = any(data.get(k) for k in ("agent_id", "agent_type", "agentId", "agentType"))
     if tool == "codex" and "transcript_path" in data and not data.get("transcript_path"):
         helper = True  # Codex's internal threads have no transcript file
-    main = row["session_id"]
-    if helper or (main and sid and sid != main and not (ev == "start" and data.get("source") in ("clear", "resume"))):
+    source = data.get("source", "")
+
+    def decide_seat(row) -> tuple[str, bool, bool]:
+        """The recorded main session, whether this hook comes from another one, and whether it moves the seat there:
+        only its own SessionStart can (replaces_seat)."""
+        main = row["session_id"]
+        moved = bool(main and sid and sid != main)
+        return main, moved, moved and ev == "start" and not helper and replaces_seat(conn, tool, agent, data, sid)
+
+    main, moved, switch = decide_seat(row)
+    if switch:
+        # The seat moves only with this agent's seat lock held alone, so a hook of the old conversation that is already
+        # running finishes first: a Stop paused there once filed the old conversation's answer under the new
+        # conversation's request. The shared lock is let go and the exclusive one taken (two starts converting theirs
+        # in place would wait on each other), and the seat is decided again from what is recorded then.
+        hold.close()
+        hold = take_lock(agent_lock(agent), wait=HOOK_LOCK_WAIT)  # noqa: F841 (held until exit)
+        if hold is None:
+            hook_log(f"{agent} {tool} {ev}: the seat stayed locked for {HOOK_LOCK_WAIT} s, so this start was skipped")
+            return emit(tool, "noop", "")
+        row = agent_row(conn, agent)
+        if row is None or older_launch(row):
+            return emit(tool, "noop", "")
+        main, moved, switch = decide_seat(row)
+    if helper or (moved and not switch):
         if tool == "codex" and ev == "tool" and data.get("agent_id"):
             return codex_helper(conn, tool, agent, row, ev, sid, data)
         if os.environ.get("AICHORD_DEBUG") == "1":
             hook_log(f"ignored {ev} from a helper or another session of {agent} (session {sid})")
         return emit(tool, "noop", "")
     if sid and sid != main:
-        conn.execute("UPDATE agents SET session_id=? WHERE name=?", (sid, agent))
-        meta_set(conn, f"seated:{agent}", "")
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute("UPDATE agents SET session_id=? WHERE name=?", (sid, agent))
+            meta_set(conn, f"seated:{agent}", "")
+            if moved and tool == "codex":
+                left_conversation(conn, agent, main, fresh=source != "resume")
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
         row = agent_row(conn, agent)
     if tool == "claude":  # where aichord wakes this session: Claude Code (2.1.224 and later) tells every hook
         sock = os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET", "")
@@ -1884,7 +2218,7 @@ def handle_hook(tool: str, ev: str, agent: str, data: dict) -> int:
         return 0
 
     if ev == "prompt":
-        mid = record_prompt(conn, agent, prompt_of(tool, data))
+        mid = record_prompt(conn, agent, prompt_of(tool, data), tool, data)
         return emit(tool, "prompt", context([mid]))
 
     if ev == "tool":
@@ -1908,6 +2242,14 @@ def handle_hook(tool: str, ev: str, agent: str, data: dict) -> int:
         if any(kind == "compacted" for kind, _ in events):  # Antigravity has no compaction hook
             compacted()
             events = [e for e in events if e[0] != "compacted"]  # not a finished task
+        answers = [value for kind, value in events if kind == "answer"]
+        events = [e for e in events if e[0] != "answer"]
+        if answers and row["turn_from"] == "user" and not meta_get(conn, f"skip_answer:{agent}"):
+            # Antigravity skips its Stop when a background task or helper finishes while agy writes its answer, and
+            # goes straight on to the next model call: the answer that ended the last call is recorded here, before a
+            # prompt in this batch changes the request. Once only the "waiting" line before it was kept.
+            # One its Stop recorded isn't saved again.
+            record_answer(conn, agent, answers[-1])
         mids = agy_follow_turns(conn, agent, events)
         if not any(kind == "prompt" for kind, _ in events):
             set_state(conn, agent, "busy")
@@ -1922,10 +2264,7 @@ def handle_hook(tool: str, ev: str, agent: str, data: dict) -> int:
 def stop_hook(conn, tool: str, agent: str, row, data: dict) -> int:
     """The end of a turn, in this order:
     0. In Claude Code, a wake-up whose own prompt never came is counted as lost (end_lost_wake).
-    1. The answer to the user is recorded: the final text of a turn on the user's work, filed by time after the
-       user's latest message to this agent (a timeline). A repeated text isn't saved twice. One given while the
-       agent's own question is open isn't shown to the agents still answering it, and the user's messages that
-       question came after stay on the agent's list of messages it hasn't finished answering (open_msgs).
+    1. The answer to the user is recorded: the final text of a turn on the user's work (record_answer).
     2. The agent is marked idle, and only then is mail looked for: a message stored meanwhile is found here or
        wakes the agent (post), never neither.
     3. New mail makes the turn carry on; so does a question it read in this launch and hasn't answered (once).
@@ -1938,29 +2277,10 @@ def stop_hook(conn, tool: str, agent: str, row, data: dict) -> int:
     skipped = meta_get(conn, f"skip_answer:{agent}")  # the turn ran a tool command such as /compact
     if skipped:
         meta_set(conn, f"skip_answer:{agent}", "")
-    request = meta_get(conn, f"turn_msg:{agent}")
-    said = f"{request}\n{answer}"  # the same text again counts as a repeat only after the same message of the user's
-    if nothing_new(conn, agent, request, answer):
-        skipped = "1"
-    if not skipped and row["turn_from"] == "user" and request.isdigit() and answer \
-            and said != meta_get(conn, f"turn_answer:{agent}"):
-        # An answer given while the agent's own question is open is its first view, not its last word: 31 % of the
-        # answers were such, and each was shown to the two agents still working on the question. A question counts
-        # while it is fresh (AWAIT_FRESH), and for the user's messages that came before it: those stay on the list.
-        # Every other message leaves the list with this answer, and its thread shows this answer as the one that
-        # followed (cmd_thread). Nothing records which messages an answer covers: it is filed by time, and answers
-        # cite their own message's number in about one case in ten.
-        asks = [r for r in open_asks(conn, agent) if now() - r["ts"] < AWAIT_FRESH]
-        opened = meta_ids(conn, f"open_msgs:{agent}")
-        held = [i for i in opened if any(r["message"] > i for r in asks)]
-        waiting_on = {r["recipient"] for r in asks if r["message"] > min(opened + [int(request)])}
-        mid = post(conn, agent, ["user"], {n: "context" for n in live_names(conn, exclude=agent) if n not in waiting_on},
-                   "answer", answer, thread=int(request))
-        for i in opened:
-            if i not in held and i != int(request):
-                meta_set(conn, f"next_answer:{i}", str(mid))
-        meta_set(conn, f"turn_answer:{agent}", said)
-        meta_set(conn, f"open_msgs:{agent}", json.dumps(held))
+        if answer:  # counted as said, so agy's next model call doesn't record it from the transcript (agy_pre)
+            meta_set(conn, f"turn_answer:{agent}", f"{meta_get(conn, f'turn_msg:{agent}')}\n{answer}")
+    if not skipped and row["turn_from"] == "user":
+        record_answer(conn, agent, answer)
     if tool == "codex" and row["turn_from"] == "user":
         # Results that arrive later from helpers belong to the user's work: a reused helper starts no SubagentStart and
         # may take no step, so its assignment is invisible here. The worst case is an extra line in the user's thread,
@@ -1981,18 +2301,47 @@ def stop_hook(conn, tool: str, agent: str, row, data: dict) -> int:
     collected = claim_helpers(conn, agent) if tool == "codex" else None
     if collected is not None:  # a result arrived while it worked: collect it now, on the work it paused for them
         set_state(conn, agent, "busy", detail="collecting its helpers' results", **({"turn_from": collected} if collected else {}))
-        meta_set(conn, f"collecting:{agent}", request)
         return emit(tool, "stop", COLLECT)
     owed = unanswered(conn, agent, row, tool, data)
     if owed:
         set_state(conn, agent, "busy", detail="answering a question it read")
         return emit(tool, "stop", owed)
     if tool == "agy" and not lock_held(checker_lock(agent)) and not meta_get(conn, f"reminded:{agent}"):
+        # Left idle, so status and receipts say it can't be woken until its watch runs: marked busy, a new agy that
+        # never started its watch was waited on for 10 hours 43 minutes, until the user typed "hey".
         meta_set(conn, f"reminded:{agent}", "1")
-        set_state(conn, agent, "busy", detail="restarting aichord watch")
+        set_state(conn, agent, "idle", detail="asked to start aichord watch")
         return emit(tool, "stop", WATCH_AGAIN)
     tend(conn, skip=agent, retry_now=True)  # a wake-up that just failed in a sandboxed command is tried at once
     return emit(tool, "noop", "")
+
+
+def record_answer(conn, agent: str, answer: str) -> None:
+    """The final text of a turn on the user's work, recorded as the agent's answer and filed by time after the user's
+    latest message to this agent (a timeline). A repeated text isn't saved twice, nor a bare "nothing new"
+    (nothing_new). An answer given while the agent's own question is open is its first view, not its last word: 31 %
+    of the answers were such, and each was shown to the two agents still working on the question. So it isn't shown to
+    them, and the user's messages that question came after stay on the agent's list of messages it hasn't finished
+    answering (open_msgs); a question counts while it is fresh (AWAIT_FRESH). Every other message leaves the list with
+    this answer, and its thread shows this answer as the one that followed (cmd_thread). Nothing records which
+    messages an answer covers: it is filed by time, and answers cite their own message's number in about one case in
+    ten."""
+    request = meta_get(conn, f"turn_msg:{agent}")
+    said = f"{request}\n{answer}"  # the same text again counts as a repeat only after the same message of the user's
+    if not request.isdigit() or not answer or said == meta_get(conn, f"turn_answer:{agent}") \
+            or nothing_new(conn, agent, request, answer):
+        return
+    asks = [r for r in open_asks(conn, agent) if now() - r["ts"] < AWAIT_FRESH]
+    opened = open_msgs(conn, agent)  # those held too long leave here, with no link to this answer
+    held = [i for i in opened if any(r["message"] > i for r in asks)]
+    waiting_on = {r["recipient"] for r in asks if r["message"] > min(opened + [int(request)])}
+    mid = post(conn, agent, ["user"], {n: "context" for n in live_names(conn, exclude=agent) if n not in waiting_on},
+               "answer", answer, thread=int(request))
+    for i in opened:
+        if i not in held and i != int(request):
+            meta_set(conn, f"next_answer:{i}", str(mid))
+    meta_set(conn, f"turn_answer:{agent}", said)
+    meta_set(conn, f"open_msgs:{agent}", json.dumps(held))
 
 
 def unanswered(conn, agent: str, row, tool: str, data: dict) -> str:
@@ -2019,11 +2368,12 @@ def unanswered(conn, agent: str, row, tool: str, data: dict) -> str:
             "say so in one line and stop.")
 
 
-def record_prompt(conn, agent: str, text: str) -> int | None:
+def record_prompt(conn, agent: str, text: str, tool: str = "", data: dict | None = None) -> int | None:
     """Something arrived in the agent's input box: the user's own words, or a line the tools or aichord wrote.
     Each of the user's messages starts a thread of its own, and the agent's answers are filed after the latest one
-    (Stop hook). Returns the number of the user's recorded message."""
-    if text and not_from_user(text):
+    (Stop hook). A continuation the tool wrote goes on with the agent's current work, as aichord's own lines do.
+    Returns the number of the user's recorded message."""
+    if text and not_from_user(text, tool, data):
         # aichord's wake-ups, finished background commands and helper reports. A finished task goes on with the work
         # it was started for (recorded at its start), and so does the wake-up after Codex helpers finish; anything
         # else with the work the agent was on (a mail wake-up has already set that, from what it carries).
@@ -2037,10 +2387,9 @@ def record_prompt(conn, agent: str, text: str) -> int | None:
             owner = meta_get(conn, f"helpers_owner:{agent}") or owner
             for key in ("helpers_owner", "helpers_pending"):
                 meta_set(conn, f"{key}:{agent}", "")
-            meta_set(conn, f"collecting:{agent}", meta_get(conn, f"turn_msg:{agent}"))
         set_state(conn, agent, "busy", detail="handling aichord messages", **({"turn_from": owner} if owner else {}))
         return None
-    for key in ("helpers_owner", "helpers_pending", "collecting"):  # the user's turn sees waiting results itself
+    for key in ("helpers_owner", "helpers_pending"):  # the user's turn sees waiting results itself
         meta_set(conn, f"{key}:{agent}", "")
     if not text or is_slash_command(text):
         # A tool command (/compact) isn't a request: what it prints isn't an answer, and the user's request stays open.
@@ -2064,16 +2413,13 @@ COLLECT = (f"{HELPERS_DONE}. Collect their results (if one isn't in your convers
 
 
 def nothing_new(conn, agent: str, request: str, answer: str) -> bool:
-    """At a stop: whether the turn only collected helper results that changed nothing, for a message of the user's
-    that already has this agent's answer. Such a text isn't recorded: closing lines like "Both helper reviews were
-    incorporated; no helper work remains pending" once made about 170 extra answers in the user's threads. Only a
-    collection aichord started counts (its stop, or its wake-up's prompt, marks it for that request), so the user's
-    own request for those words is still recorded. The mark is used up here."""
-    marked = meta_get(conn, f"collecting:{agent}")
-    if not marked:
-        return False
-    meta_set(conn, f"collecting:{agent}", "")
-    return (marked == request and request.isdigit() and answer.strip().strip(".!").strip().lower() == NOTHING_NEW
+    """Whether a turn's final text is only "nothing new", for a message of the user's that already has this agent's
+    answer: the skill tells every agent to end so when helpers' results or replies change nothing it has said, and
+    such a text isn't recorded. Closing lines like "Both helper reviews were incorporated; no helper work remains
+    pending" once made about 170 extra answers in the user's threads, and an Antigravity agent's "nothing new" was
+    recorded as its answer. The user's own request for those words still gets its first answer
+    recorded."""
+    return (request.isdigit() and answer.strip().strip(".!").strip().lower() == NOTHING_NEW
             and conn.execute("SELECT 1 FROM messages WHERE kind = 'answer' AND sender = ? AND thread = ?",
                              (agent, int(request))).fetchone() is not None)
 
@@ -2195,10 +2541,29 @@ def message_number(conn, agent: str, mids: list[int | None]) -> str:
     mids = [m for m in mids if m]
     if not mids:
         return ""
-    earlier = [i for i in meta_ids(conn, f"open_msgs:{agent}") if i < mids[-1]][-OPEN_MSGS:]
+    earlier = [i for i in open_msgs(conn, agent) if i < mids[-1]][-OPEN_MSGS:]
     also = (f" Earlier messages of the user's that you haven't finished answering: {', '.join(f'#{i}' for i in earlier)}. "
             "Your answer covers each one that still stands, and cites its number.") if earlier else ""
     return f"{MARK} This is the user's message #{mids[-1]}.{also}\n\n"
+
+
+def open_msgs(conn, agent: str) -> list[int]:
+    """The user's messages the agent hasn't finished answering (meta open_msgs), without those held there too long:
+    one answered while the agent's own question was open stays held, and once that question closed or aged, the next
+    answer, on anything, was linked to it as the one that followed, more than a day later in one case (#743). Such a
+    message leaves once it is older than AWAIT_FRESH and an answer of the agent's came after it, unless a fresh
+    question of the agent's came after it too. Answers are filed by time, so one answer covers a batch, filed under the
+    latest of its messages (in one project #263 answered #255 and #259, and was filed after #259). A message still
+    on the list with no answer after it stays: nothing has answered it yet."""
+    opened = meta_ids(conn, f"open_msgs:{agent}")
+    if not opened:
+        return []
+    asked = [r["message"] for r in open_asks(conn, agent) if now() - r["ts"] < AWAIT_FRESH]
+    stale = {r[0] for r in conn.execute(
+        f"SELECT m.id FROM messages m WHERE m.id IN ({','.join('?' * len(opened))}) AND m.ts < ? AND EXISTS (SELECT 1 "
+        "FROM messages a WHERE a.kind = 'answer' AND a.sender = ? AND a.id > m.id)",
+        (*opened, now() - AWAIT_FRESH, agent))}
+    return [i for i in opened if i not in stale or any(a > i for a in asked)]
 
 
 def older_launch(row) -> bool:
@@ -2593,8 +2958,9 @@ def cmd_launch(args) -> None:
             "pane=excluded.pane, session_id=excluded.session_id, state='starting', detail='', updated=excluded.updated, "
             "launched=excluded.launched, turn_from=''", (name, tool, os.environ.get("TMUX_PANE", ""), resume, launched, launched))
         for key in ("seated", "reminded", "turn_msg", "turn_answer", "skip_answer", "reply_reminded", "task_owners",
-                    "agy_running", "helpers_owner", "helpers_pending", "collecting", "agy_watches", "watch_ended",
-                    "last_wake", "wake_error", "wake_stall", "socket", "socket_token", "claude_config"):
+                    "agy_running", "helpers_owner", "helpers_pending", "agy_watches", "watch_ended",
+                    "last_wake", "wake_error", "wake_stall", "socket", "socket_token", "claude_config", "wait_owner",
+                    "left_sessions"):
             meta_set(conn, f"{key}:{name}", "")
         meta_set(conn, f"reground:{name}", "" if resume else "launched")  # a resumed conversation keeps its context
         if not resume:  # and still owes the user the answers it owed
@@ -2909,9 +3275,10 @@ def cmd_up(args, restart: bool = False) -> None:
 
 def check_name(name: str) -> str:
     """Why this can't be an agent's name, or ""."""
-    if not re.fullmatch(r"[a-z][a-z0-9_-]{0,15}", name) or name in RESERVED_NAMES:
+    if not re.fullmatch(r"[a-z][a-z0-9_-]{0,15}", name) or name in RESERVED_NAMES or name.endswith("-guest"):
         return (f"{name!r} can't be an agent's name: names are short lowercase words (letters, digits, - and _), "
-                f"not {', '.join(sorted(RESERVED_NAMES))}.")
+                f"not {', '.join(sorted(RESERVED_NAMES))}, and not ending in -guest (the name of a session outside "
+                "the team).")
     return ""
 
 
@@ -3000,13 +3367,15 @@ TAB_MARK = "@aichord_agent"  # a tmux option on each tab aichord opens for an ag
 
 
 def agent_tab_setup(win: str, pane: str, name: str, root: Path) -> None:
-    """A tab aichord opens for an agent: it keeps its name, it stays on screen as a closed tab with the last output
-    when the agent's tool exits (nothing else can run in it), and its pane carries the agent's mark. The mark is the
-    pane's, not the tab's: a pane the user splits off beside it doesn't get it."""
-    for option, value in (("allow-rename", "off"), ("remain-on-exit", "on")):
-        subprocess.run(["tmux", "set-option", "-w", "-t", win, option, value], capture_output=True)
-    subprocess.run(["tmux", "set-option", "-p", "-t", pane, TAB_MARK, f"{name} {os.path.realpath(root)}"],
-                   capture_output=True)
+    """A tab aichord opens for an agent: it keeps its name, and its pane carries the agent's mark. Nothing else can run
+    in it, so when the tool exits with status 0 (every tool does when the user quits it at its prompt with Ctrl-C or
+    Ctrl-D) the tab closes; on any other status or a signal (quitting at Claude Code's trust prompt gives 1) it stays
+    on screen as a closed tab with the last output. Tabs used to stay after every exit, as "Pane is dead (status 0)",
+    for the user to close by hand (#738). The mark and the exit rule are the pane's, not the tab's: a pane the user
+    splits off beside it gets neither."""
+    subprocess.run(["tmux", "set-option", "-w", "-t", win, "allow-rename", "off"], capture_output=True)
+    for option, value in (("remain-on-exit", "failed"), (TAB_MARK, f"{name} {os.path.realpath(root)}")):
+        subprocess.run(["tmux", "set-option", "-p", "-t", pane, option, value], capture_output=True)
 
 
 def marked_panes(root: Path) -> list[tuple[str, str, bool]]:
@@ -3223,7 +3592,10 @@ def cmd_stop(args) -> None:
             + (f" The questions it still owed are closed for it: {', '.join(f'#{i}' for i in owed)}." if owed else ""))
     post(conn, me(), ["team"], {n: "context" for n in live_names(conn, exclude=me())}, "note", said,
          subject=f"{name} {'left the team' if args.drop else 'stopped'}")
-    print(said + ("" if target or not a["pane"] else " aichord didn't open its tab, so nothing was closed."))
+    panes = tmux_panes() if a["pane"] and not target else {}
+    print(said + ("" if target or not a["pane"] else " tmux couldn't list its tabs, so nothing was closed." if not panes
+                  else " Its tab had already closed." if a["pane"] not in panes
+                  else " aichord didn't open its tab, so nothing was closed."))
 
 
 # ---- presence and wake-up paths -------------------------------------------------------------
@@ -3398,8 +3770,8 @@ def wake_path(a, conn=None) -> str:
 #   message with "sender=<its id>" and starts a new model call.
 
 AGY_HOOKS_FILE = Path.home() / ".gemini" / "config" / "hooks.json"
-WATCH_AGAIN = (f"{MARK} Your aichord watch isn't running, so new messages can't wake you. Run aichord inbox, then "
-               "start aichord watch again as a background command.")
+WATCH_AGAIN = (f"{MARK} Your aichord watch isn't running, so new messages can't wake you. Start aichord watch again "
+               "as a background command.")
 
 
 def emit_agy(kind: str, text: str) -> int:
@@ -3444,8 +3816,10 @@ AGY_FINISHED = re.compile(r"sender=(\S+)")
 
 def agy_new_events(conn, agent: str, path: str) -> list[tuple[str, str]]:
     """What appeared in agy's transcript since the last call, in order: ("prompt", text) for typed input,
-    ("started", id) or ("started_watch", id) for a background task or helper being started, ("finished", id), and
-    ("compacted", step) when Antigravity replaced the conversation with a summary (a CHECKPOINT step: each of the 16
+    ("started", id) or ("started_watch", id) for a background task or helper being started, ("finished", id),
+    ("answer", text) for a response that ended a model call (text and no tool calls: so were all 288 that ended a
+    turn in three of agy's transcripts), and ("compacted", step) when Antigravity replaced the conversation with a
+    summary (a CHECKPOINT step: each of the 16
     compactions in one long transcript was one). A transcript that was replaced or rewritten is read again from its
     start, and then only steps numbered after the last one handled count."""
     if not path or not os.path.exists(path):
@@ -3470,6 +3844,9 @@ def agy_new_events(conn, agent: str, path: str) -> list[tuple[str, str]]:
         content = str(s.get("content", ""))
         if s.get("type") == "USER_INPUT" and s.get("source") == "USER_EXPLICIT":
             events.append(("prompt", agy_request_text(s)))
+        elif s.get("type") == "PLANNER_RESPONSE":
+            if agy_ending(s):
+                events.append(("answer", s["content"]))
         elif s.get("type") == "GENERIC" and AGY_START_STEP.search(content):
             kind = "started_watch" if re.search(r"Task Description: .*\baichord watch\b", content) else "started"
             events += [(kind, a or b) for a, b in AGY_STARTED.findall(content)]
@@ -3570,7 +3947,14 @@ def helpers_running(conn, agent: str) -> bool:
     return any(now() - v[0] < HELPER_QUIET for v in json.loads(meta_get(conn, f"agy_running:{agent}") or "{}").values())
 
 
+def agy_ending(step: dict) -> bool:
+    """A response that ends a model call: text, and no tool calls."""
+    return isinstance(step.get("content"), str) and bool(step["content"].strip()) and not step.get("tool_calls")
+
+
 def agy_last_answer(path: str) -> str:
+    """The text that ended agy's last model call, or "" when it ended on tool calls: an older text, perhaps a peer
+    turn's reply, is never taken for it."""
     if not path or not os.path.exists(path):
         return ""
     size = os.path.getsize(path)
@@ -3579,8 +3963,8 @@ def agy_last_answer(path: str) -> str:
     for s in steps:
         if s.get("type") == "USER_INPUT" and s.get("source") == "USER_EXPLICIT":
             answer = ""
-        elif s.get("type") == "PLANNER_RESPONSE" and isinstance(s.get("content"), str) and s["content"].strip():
-            answer = s["content"]
+        elif s.get("type") == "PLANNER_RESPONSE":
+            answer = s["content"] if agy_ending(s) else ""
     return answer
 
 
@@ -3606,11 +3990,11 @@ def agy_hooks_entry(python: str | None = None) -> dict:
 def cmd_watch(args) -> None:
     """Run as a background command. Ends when new mail arrives, printing only a hint: the mail stays unread in the
     inbox, so a dropped or cut-off result loses nothing. Ends quietly if the agent exits or is launched again."""
-    conn, agent = db(), me()
-    if agent == "user":
+    if not os.environ.get("AICHORD_AGENT"):  # the user and a guest
         sys.exit("aichord watch is for agents (it needs AICHORD_AGENT).")
-    lock = take_lock(checker_lock(agent), wait=1)
-    if lock is None:
+    conn, agent = db(), me()
+    lock = take_lock(checker_lock(agent), wait=0)  # at once: Antigravity puts a command still running after 0.5 s
+    if lock is None:                               # in the background, and its end woke agy for nothing (11 times)
         print("An aichord watch is already running for you; nothing to do.")
         return
     meta_set(conn, f"reminded:{agent}", "")
@@ -3625,7 +4009,8 @@ def cmd_watch(args) -> None:
             # the work their questions were asked for. Recorded now, because a hook may show the mail before the
             # finish reaches agy's transcript.
             meta_set(conn, f"watch_ended:{agent}", work_of(conn, mail) or "own")
-            print(f"{MARK} New mail: run aichord inbox, then start aichord watch again as a background command.")
+            print(f"{MARK} New mail. It comes with your next step; run aichord inbox only if a message there is "
+                  "shortened. Then start aichord watch again as a background command.")
             return
         time.sleep(1.0)
 
@@ -3720,8 +4105,9 @@ Agents (and the user, from any shell):
                                                          unless --wait says otherwise, at most 540)
   aichord wait [N ...] [--wait SECONDS]                    wait again for replies (90 s by default, at most 540)
   aichord reply N [TEXT]                                   answer message N
-  aichord send [--to a,b] [--wake] [TEXT]                  a note that needs no reply; it waits for each recipient's
-                                                         next step, unless --wake starts an idle agent's turn
+  aichord send [--to a,b] [--wake] [TEXT]                  a note that needs no reply (aichord note works too); it
+                                                         waits for each recipient's next step, unless --wake starts
+                                                         an idle agent's turn
   aichord inbox | read N ... | thread N                    unread messages and unanswered questions; one message; a thread
   aichord decide [--supersedes D3,D5] [--thread N] TEXT    record a numbered decision; --supersedes lists the decisions
                                                          it replaces
@@ -3732,11 +4118,14 @@ Agents (and the user, from any shell):
                                                          one (the user's intent in their words, each claim with its #N)
   aichord track --reviewed N                               the user's messages through #N are folded into the tracks
   aichord recall PATTERN [--limit N]                       search every decision and message
-  aichord code [--to NAME] [TEXT]                          a coding task (default: the agent that writes code;
+  aichord code [--to NAME] [--wait SECONDS] [TEXT]         a coding task (default: the agent that writes code;
                                                          with several, name one). --to takes agent names, or a
                                                          tool's name for every agent in it (--to codex)
-  aichord review [--base REF] [--include PATH] [--to a,b] [TEXT]   review request with a working-tree snapshot
-                                                         (--include: only these untracked paths)
+  aichord review [--base REF] [--include PATH] [--to a,b] [--wait SECONDS] [TEXT]   review request with a working-tree
+                                                         snapshot (--include: only these untracked paths). Neither
+                                                         waits for the replies unless --wait says so
+  aichord rule [TEXT]                                      the user's standing rules for every project: add one, or
+                                                         show them
   aichord status | tail                                    who is busy or idle; live log
   aichord glossary [add TERM MEANING]                      project terms
   aichord watch                                            (agy) run in the background; ends, waking you, on new mail
@@ -3765,6 +4154,8 @@ The user:
                                                          --drop takes it off the team; --force stops one that works
   aichord launch NAME [--tool claude|agy|codex] [--resume ID] [-- ARGS]   start one agent in the current pane
   aichord say [--to a,b] TEXT                              post to the team as the user
+An AI agent's session that aichord didn't start posts as a guest (claude-guest, codex-guest, agy-guest): ask, send,
+reply, code and review, nothing else; it reads the replies with aichord thread N.
   aichord install [--dry-run] | uninstall                  set up the command, skill links and hooks
 Text can be given as arguments or on stdin (use a heredoc for multi-line text).
 """
@@ -3785,6 +4176,9 @@ def command_help(cmd: str) -> str:
     return "\n".join(out) if out else HELP
 
 
+POSTING_COMMANDS = ("ask", "code", "review", "send", "reply", "decide", "close", "say", "spawn", "stop")  # and the writes of track and rule
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="aichord", add_help=False)
     sub = p.add_subparsers(dest="cmd")
@@ -3799,7 +4193,7 @@ def main(argv: list[str] | None = None) -> int:
         sp.add_argument("--to")
         sp.add_argument("--subject", "-s")
         sp.add_argument("--no-wait", action="store_true")
-        sp.add_argument("--wait", type=int, default=WAIT_SECONDS)
+        sp.add_argument("--wait", type=int)  # default: 90 s for a question, none for a review or a coding task
         sp.add_argument("--ref", default="")
         if name == "review":
             sp.add_argument("--base")
@@ -3808,9 +4202,13 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--to")
     sp.add_argument("--subject", "-s")
     sp.add_argument("--wake", action="store_true")
+    # A note and a reply never wait; --no-wait is taken and ignored, because agents type it by habit and a reply
+    # refused for it was lost twice.
+    sp.add_argument("--no-wait", action="store_true")
     sp = sub.add_parser("reply", add_help=False)
     sp.add_argument("id", type=int)
     sp.add_argument("text", nargs="*")
+    sp.add_argument("--no-wait", action="store_true")
     sp = sub.add_parser("wait", add_help=False)
     sp.add_argument("threads", nargs="*", type=int)
     sp.add_argument("--wait", "--max", dest="max", type=int, default=WAIT_SECONDS)  # the same name as on ask
@@ -3839,6 +4237,7 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--limit", type=int, default=20)
     sp = text_cmd("say")
     sp.add_argument("--to")
+    text_cmd("rule")
     sub.add_parser("status", add_help=False)
     sp = sub.add_parser("tail", add_help=False)
     sp.add_argument("-n", type=int, default=20)
@@ -3878,6 +4277,8 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("help", add_help=False)
 
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["note"]:  # the word agents type for a note: 7 times in a week, each refused with the usage screen
+        argv[0] = "send"
     tool_args: list[str] = []
     if argv[:1] in (["launch"], ["spawn"]) and "--" in argv:  # everything after "--" goes to the tool itself
         cut = argv.index("--")
@@ -3893,11 +4294,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.cmd == "hook":
         return hook_main(args.tool, args.event)
+    if args.cmd in POSTING_COMMANDS:  # before anything is changed (a review's snapshot, a decision, a tab)
+        refuse_outside_agent(args.cmd)
     handlers = {
         "ask": lambda a: cmd_ask(a, "ask"), "code": lambda a: cmd_ask(a, "code"),
         "review": lambda a: cmd_ask(a, "review"), "send": cmd_send, "reply": cmd_reply, "wait": cmd_wait,
         "inbox": cmd_inbox, "read": cmd_read, "thread": cmd_thread, "decide": cmd_decide, "say": cmd_say,
-        "close": cmd_close, "recall": cmd_recall, "track": cmd_track,
+        "close": cmd_close, "recall": cmd_recall, "track": cmd_track, "rule": cmd_rule,
         "status": cmd_status, "tail": cmd_tail, "glossary": lambda a: cmd_glossary(argparse.Namespace(
             term=a.term if a.op == "add" else None, meaning=a.meaning)),
         "launch": cmd_launch, "up": cmd_up, "restart": lambda a: cmd_up(a, restart=True),

@@ -31,7 +31,7 @@ FAILS: list[str] = []
 # When an agent in an aichord session runs these tests, its own identity, session, message socket and tmux must not
 # leak in: a simulated claude with the real session's socket would post into that real session.
 CLEAN_ENV = {k: v for k, v in os.environ.items() if not k.startswith("CLAUDE_CODE_") and k not in (
-    "AICHORD_AGENT", "AICHORD_TOOL", "AICHORD_LAUNCHED", "CODEX_THREAD_ID", "ANTIGRAVITY_CONVERSATION_ID", "TMUX",
+    "CLAUDECODE", "AICHORD_AGENT", "AICHORD_TOOL", "AICHORD_LAUNCHED", "CODEX_THREAD_ID", "ANTIGRAVITY_CONVERSATION_ID", "TMUX",
     "TMUX_PANE")}
 
 
@@ -323,7 +323,138 @@ with tempfile.TemporaryDirectory() as tmp:
     check("helper sessions don't take over the agent's session", row["session_id"] == "s-codex", dict(row))
     check("a helper ending doesn't mark the agent gone", row["state"] != "gone", dict(row))
     out = run("codex", "status", env_extra={"AICHORD_TOOL": "codex", "CODEX_THREAD_ID": "s-codex-2"})
-    check("the agent's own command confirms its session", q("SELECT session_id FROM agents WHERE name='codex'")[0]["session_id"] == "s-codex-2")
+    kept = q("SELECT session_id FROM agents WHERE name='codex'")[0]["session_id"]
+    set_sql("UPDATE agents SET session_id='' WHERE name='codex'")
+    run("codex", "status", env_extra={"AICHORD_TOOL": "codex", "CODEX_THREAD_ID": "s-codex"})
+    check("the agent's own command confirms its session when none is recorded, and never replaces a recorded one (only "
+          "a checked SessionStart does, #743)",
+          kept == "s-codex" and q("SELECT session_id FROM agents WHERE name='codex'")[0]["session_id"] == "s-codex", kept)
+
+    # 13e. Codex's /new starts a new conversation with source "startup" (Codex 0.169.0), and four of the user's messages
+    # went unrecorded while it was ignored (#743). It becomes the agent's conversation when the first line of its
+    # transcript names a main conversation of the command-line tool with that id. Codex's guardian thread has a real
+    # transcript of its own and doesn't, and a late start of the conversation the agent left can't take it back.
+    rollouts = Path(tmp) / "rollouts"
+    rollouts.mkdir()
+
+    def codex_start(sid, source, how="startup"):
+        path = rollouts / f"rollout-{sid}.jsonl"
+        path.write_text(json.dumps({"timestamp": "2026-11-23T16:17:38.000Z", "type": "session_meta", "payload": {
+            "id": sid, "session_id": sid, "source": source, "originator": "codex-tui"}}) + "\n"
+            + json.dumps({"type": "event_msg", "payload": {"type": "task_started"}}) + "\n")
+        return hook("codex", "codex", "SessionStart", {"session_id": sid, "source": how, "transcript_path": str(path)})
+
+    codex_start("s-guard", {"subagent": {"other": "guardian"}})
+    check("a Codex thread with a real transcript whose first line names a guardian, not the command-line tool, doesn't "
+          "take the agent's conversation",
+          q("SELECT session_id FROM agents WHERE name='codex'")[0]["session_id"] == "s-codex")
+    hook("codex", "codex", "UserPromptSubmit", {"session_id": "s-codex", "prompt": "Check the old pool."})
+    run("agy", "send", "--to", "codex", "A note a wake-up carried into the old conversation.")
+    noted = q("SELECT MAX(id) AS n FROM messages")[0]["n"]
+    set_sql("UPDATE deliveries SET notified=1 WHERE message=? AND recipient='codex'", noted)
+    for key, value in (("wake_pending", "1.5"), ("wake_msgs", json.dumps([noted]))):
+        set_sql("INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                f"{key}:codex", value)
+    started = context(codex_start("s-codex-2", "cli"))
+    seat = dict(q("SELECT session_id, turn_from FROM agents WHERE name='codex'")[0])
+    left = {r["key"]: r["value"] for r in q("SELECT key, value FROM meta WHERE key IN ('turn_msg:codex', "
+                                            "'open_msgs:codex', 'wake_pending:codex')")}
+    check("Codex's /new (a start with source startup) whose transcript names a main conversation with its id becomes the "
+          "agent's conversation: the old turn, its request and open messages go, a wake-up queued to the old one gives "
+          "its mail back, and the start note comes again",
+          seat == {"session_id": "s-codex-2", "turn_from": ""} and set(left.values()) == {""}
+          and "You are codex" in started and "The team's recent discussion" in started
+          and "A note a wake-up carried into the old conversation." in started, f"{seat} {left} {started[:300]}")
+    codex_start("s-codex", "cli")
+    check("a late start of the conversation the agent left can't take it back",
+          q("SELECT session_id FROM agents WHERE name='codex'")[0]["session_id"] == "s-codex-2")
+    # A /resume or /clear in Codex counts only for a main conversation too: a guardian's thread once took the seat with
+    # source resume (#773). A resume is the one way back to a conversation the agent left.
+    codex_session = lambda: q("SELECT session_id FROM agents WHERE name='codex'")[0]["session_id"]  # noqa: E731
+    codex_start("s-guard-2", {"subagent": {"other": "guardian"}}, how="resume")
+    hook("codex", "codex", "SessionStart", {"session_id": "s-cleared", "source": "clear",
+                                             "transcript_path": str(rollouts / "missing.jsonl")})
+    refused = codex_session()
+    codex_start("s-codex", "cli", how="resume")
+    resumed = codex_session()
+    codex_start("s-codex-2", "cli", how="resume")  # and back, for the sections after this one
+    check("a Codex start with source resume or clear takes the seat only for a main conversation (a guardian's thread or "
+          "a missing transcript doesn't), and a verified resume brings back a conversation the agent left",
+          refused == "s-codex-2" and resumed == "s-codex" and codex_session() == "s-codex-2",
+          f"{refused} {resumed} {codex_session()}")
+
+    # 13f. Moving the seat waits for the agent's hooks already running, and ends what belonged to the old conversation
+    # (codex-0's reproductions, #773). A Stop of the old conversation, paused after its session check while a /new and
+    # a new request came, filed the old answer under the new request. A wait running in the old conversation kept
+    # counting after /new, and a command still running there started a new wait and took the new conversation's reply.
+    probe_switch = (
+        "import importlib.util, contextlib, io, json, os, sys, tempfile, threading, time\n"
+        "from pathlib import Path\n"
+        "spec = importlib.util.spec_from_file_location('aichord', sys.argv[1])\n"
+        "t = importlib.util.module_from_spec(spec); spec.loader.exec_module(t)\n"
+        "scratch = tempfile.TemporaryDirectory(); root = scratch.name\n"
+        "os.environ.update(AICHORD_ROOT=root, AICHORD_AGENT='codex-0', AICHORD_TOOL='codex')\n"
+        "conn, out = t.db(), {}\n"
+        "def hook(ev, sid, **data): t.handle_hook('codex', ev, 'codex-0', {'session_id': sid, **data})\n"
+        "def start(sid):\n"
+        "    p = Path(root) / (sid + '.jsonl')\n"
+        "    p.write_text(json.dumps({'type': 'session_meta', 'payload': {'id': sid, 'source': 'cli'}}) + '\\n')\n"
+        "    hook('start', sid, source='startup', transcript_path=str(p))\n"
+        "def seat(): return dict(conn.execute(\"SELECT session_id, state FROM agents WHERE name='codex-0'\").fetchone())\n"
+        "start('old'); hook('prompt', 'old', prompt='A request in the old conversation')\n"
+        "stamp = t.start_waiting(conn, 'codex-0', 'for replies')\n"  # a wait running when /new comes
+        "start('new')\n"
+        "out['old_wait'] = [t.still_waiting(conn, 'codex-0', stamp), seat()['state'],\n"
+        "                   t.meta_get(conn, 'wait_owner:codex-0')]\n"
+        "hook('prompt', 'new', prompt='A request before the next /new')\n"
+        "entered, release, real = threading.Event(), threading.Event(), t.stop_hook\n"
+        "def paused(*a):\n"  # the Stop has passed its session check
+        "    entered.set(); release.wait(10); return real(*a)\n"
+        "t.stop_hook = paused\n"
+        "stop = threading.Thread(target=hook, args=('stop', 'new'),\n"
+        "                        kwargs={'last_assistant_message': 'The answer before /new.'})\n"
+        "stop.start(); entered.wait(5)\n"
+        "nxt = threading.Thread(target=start, args=('next',)); nxt.start(); time.sleep(0.6)\n"
+        "out['start_waited'] = nxt.is_alive() and seat()['session_id'] == 'new'\n"
+        "release.set(); stop.join(); nxt.join(); t.stop_hook = real\n"
+        "hook('prompt', 'next', prompt='A request after /new')\n"
+        "out['answers'] = [list(r) for r in conn.execute(\"SELECT a.body, m.body FROM messages a JOIN messages m \"\n"
+        "                                               \"ON m.id = a.thread WHERE a.kind = 'answer'\")]\n"
+        "two = [threading.Thread(target=start, args=(s,)) for s in ('n2', 'n3')]\n"  # two starts at once
+        "began = time.time(); [x.start() for x in two]; [x.join(15) for x in two]\n"
+        "out['two_starts'] = [any(x.is_alive() for x in two), time.time() - began < 5,\n"
+        "                     seat()['session_id'] in ('n2', 'n3')]\n"
+        "now_in = seat()['session_id']\n"
+        "mid = t.post(conn, 'peer', ['codex-0'], {'codex-0': 'read'}, 'reply', 'A reply in the new conversation.')\n"
+        "def wait_as(thread):\n"  # a wait run by a command whose tool names this conversation
+        "    os.environ['CODEX_THREAD_ID'] = thread; buf = io.StringIO()\n"
+        "    with contextlib.redirect_stdout(buf):\n"
+        "        t.wait_loop(t.db(), 'codex-0', None, 5)\n"
+        "    return buf.getvalue()\n"
+        "stale = wait_as('old')\n"
+        "refused = len(t.claim_unseen(conn, 'codex-0', kinds=('reply',),\n"
+        "                             waiter=t.start_waiting(conn, 'codex-0', 'x')))\n"
+        "unclaimed = conn.execute(\"SELECT notified FROM deliveries WHERE message=? AND recipient='codex-0'\",\n"
+        "                         (mid,)).fetchone()[0] is None\n"
+        "live = wait_as(now_in)\n"
+        "out['session_wait'] = ['Not waiting' in stale, refused, unclaimed, 'A reply in the new conversation.' in live,\n"
+        "                       seat()['state']]\n"
+        "print('RESULT ' + json.dumps(out))\n")
+    out = subprocess.run([PY, "-I", "-c", probe_switch, str(SCRIPT)], capture_output=True, text=True, env=env_card,
+                         timeout=90)
+    switched = json.loads(out.stdout.split("RESULT ")[-1]) if "RESULT " in out.stdout else {}
+    check("/new ends a wait still running in the old conversation: it stops counting, and the agent is busy, not "
+          "waiting", switched.get("old_wait") == [False, "busy", ""], f"{switched} {out.stderr[-600:]}")
+    check("a start that moves the seat waits for the old conversation's Stop already running, whose answer is filed "
+          "under the old conversation's request, not the new one",
+          switched.get("start_waited") is True
+          and switched.get("answers") == [["The answer before /new.", "A request before the next /new"]],
+          f"{switched} {out.stderr[-600:]}")
+    check("two starts that move the seat at once both finish, one after the other",
+          switched.get("two_starts") == [False, True, True], f"{switched} {out.stderr[-600:]}")
+    check("a command still running in the old conversation can't start a wait or take the new conversation's reply; a "
+          "command in the new conversation can", switched.get("session_wait") == [True, 0, True, True, "busy"],
+          f"{switched} {out.stderr[-600:]}")
 
     # 13b. Claude Code delivers subagent reports, background results and socket messages as prompts. They are not
     # the user's, and one arriving mid-turn must not stop the lead's answer to the user from being shared.
@@ -340,6 +471,73 @@ with tempfile.TemporaryDirectory() as tmp:
                                     "last_assistant_message": "Five names are proposed."})
     check("the answer to the user is shared after a mid-turn subagent report",
           "Five names are proposed." in q("SELECT body FROM messages WHERE kind='answer' ORDER BY id DESC LIMIT 1")[0]["body"])
+
+    # 13c. Claude Code's continuation after a usage limit resets isn't the user's (#743): six teams recorded it as a new
+    # message of the user's. The turn goes on with the request it continues; a human origin always counts as the user's.
+    reset = ("Your claude.ai usage limit has reset. Continue the task you were working on when the limit was reached; "
+             "do not repeat work that is already complete.")
+    hook("claude", "claude", "UserPromptSubmit", {"session_id": "s-claude", "prompt": "Fix the rounding."})
+    asked_msg = q("SELECT value FROM meta WHERE key='turn_msg:claude'")[0]["value"]
+    before = len(q("SELECT * FROM messages WHERE kind='user'"))
+    hook("claude", "claude", "UserPromptSubmit", {"session_id": "s-claude", "prompt": reset})
+    hook("claude", "claude", "UserPromptSubmit", {"session_id": "s-claude", "prompt": "Goal set: keep going.",
+                                                  "origin": {"kind": "auto-continuation"}, "promptSource": "system"})
+    seat = q("SELECT turn_from FROM agents WHERE name='claude'")[0]
+    hook("claude", "claude", "Stop", {"session_id": "s-claude", "stop_hook_active": False,
+                                    "last_assistant_message": "The rounding is fixed."})
+    filed = q("SELECT thread FROM messages WHERE kind='answer' ORDER BY id DESC LIMIT 1")[0]["thread"]
+    check("a continuation Claude Code writes (the reset text, or one marked auto-continuation by the system) isn't the "
+          "user's: the turn and its answer stay with the request it continues",
+          len(q("SELECT * FROM messages WHERE kind='user'")) == before and seat["turn_from"] == "user"
+          and q("SELECT value FROM meta WHERE key='turn_msg:claude'")[0]["value"] == asked_msg and str(filed) == asked_msg,
+          [r["body"][:60] for r in q("SELECT body FROM messages WHERE kind='user' ORDER BY id DESC LIMIT 3")])
+    hook("claude", "claude", "UserPromptSubmit", {"session_id": "s-claude", "prompt": reset, "origin": {"kind": "human"},
+                                                  "promptSource": "suggestion_accepted"})
+    check("the same words with a human origin (an accepted suggestion) are the user's",
+          q("SELECT body FROM messages WHERE kind='user' ORDER BY id DESC LIMIT 1")[0]["body"] == reset)
+    before = len(q("SELECT * FROM messages WHERE kind='user'"))
+    typed = {"origin": {"kind": "human"}, "promptSource": "typed"}  # how Claude Code records aichord's first prompt too
+    hook("claude", "claude", "UserPromptSubmit", {"session_id": "s-claude", **typed, "prompt": "[aichord] Your session has "
+                                                  "started. Follow the session-start note; if nothing needs you, reply in one line."})
+    hook("claude", "claude", "UserPromptSubmit", {"session_id": "s-claude", **typed,
+                                                  "prompt": "<system-reminder> is the literal prefix I see. Why?"})
+    check("aichord's own first prompt isn't the user's though Claude Code records it as typed; the user's own words "
+          "that start like a frame, with a human origin, are",
+          len(q("SELECT * FROM messages WHERE kind='user'")) == before + 1
+          and q("SELECT body FROM messages WHERE kind='user' ORDER BY id DESC LIMIT 1")[0]["body"].startswith("<system-reminder> is"),
+          [r["body"][:60] for r in q("SELECT body FROM messages WHERE kind='user' ORDER BY id DESC LIMIT 2")])
+    hook("claude", "claude", "Stop", {"session_id": "s-claude", "stop_hook_active": False,
+                                    "last_assistant_message": "Carrying on with the rounding."})
+
+    # 13d. Only the user posts as the user (#743): an agent's `say` is refused, and an agent session aichord didn't
+    # launch (its tool's variables are set, AICHORD_AGENT isn't) can't post as the user or change the team's records
+    # (its messages go out as a guest: 72). Reads and a plain shell still work.
+    count = lambda: q("SELECT COUNT(*) n FROM messages")[0]["n"]  # noqa: E731
+    reviews = q("SELECT value FROM meta WHERE key='review_count'")
+    n0 = count()
+    said = run("agy", "say", "--to", "codex", "A note from agy.", check=False)
+    outside = {c: run(None, *a, env_extra={"CLAUDECODE": "1"}, check=False) for c, a in (
+        ("say", ("say", "Hello.")), ("track", ("track", "outside-test", "From outside (#1).")),
+        ("decide", ("decide", "Use tabs.")), ("close", ("close", "1", "Done.")))}
+    codex_outside = run(None, "decide", "Use spaces.", env_extra={"CODEX_THREAD_ID": "t-1"}, check=False)
+    reads = run(None, "status", env_extra={"CLAUDECODE": "1"}, check=False)
+    check("an agent's say is refused and points to send; an outside agent session can't post as the user, write a "
+          "track, decide or close a thread, while it can still read",
+          said.returncode != 0 and "aichord send" in said.stderr
+          and all(o.returncode != 0 and "aichord didn't launch (CLAUDECODE is set)" in o.stderr for o in outside.values())
+          and codex_outside.returncode != 0 and "CODEX_THREAD_ID is set" in codex_outside.stderr
+          and count() == n0 and q("SELECT value FROM meta WHERE key='review_count'") == reviews
+          and not q("SELECT 1 FROM tracks WHERE name='outside-test'") and reads.returncode == 0 and "Agents:" in reads.stdout,
+          said.stderr + "".join(o.stderr for o in outside.values()) + codex_outside.stderr + reads.stderr)
+    with tempfile.TemporaryDirectory() as empty:  # a refused command creates nothing, not even .aichord
+        fresh = [run(None, *a, env_extra={"CLAUDECODE": "1", "AICHORD_ROOT": empty}, check=False)
+                 for a in (("track", "--reviewed", "1"), ("decide", "Use tabs."), ("track", "x", "--done"))]
+        made = sorted(os.listdir(empty))
+    check("in a folder with no aichord session yet, a refused write leaves nothing behind",
+          all(o.returncode != 0 and "aichord didn't launch" in o.stderr for o in fresh) and made == [],
+          "".join(o.stderr for o in fresh) + str(made))
+    plain = run(None, "say", "--to", "codex", "From the user's own shell.", check=False)
+    check("the user's plain shell still posts as the user", plain.returncode == 0 and count() == n0 + 1, plain.stderr)
 
     # 14. Status and log render.
     out = run("agy", "status")
@@ -426,6 +624,26 @@ with tempfile.TemporaryDirectory() as tmp:
     left = q("SELECT * FROM deliveries WHERE message=? AND action='reply' AND replied IS NULL", stale)
     check("close finishes the thread's open questions", not left and
           q("SELECT closed FROM threads WHERE id=?", stale)[0]["closed"] == "claude: Superseded by the restart.")
+    # A late reply to a closed thread once marked its question answered again and woke the agent that asked (#743)
+    closed_at = q("SELECT replied FROM deliveries WHERE message=? AND recipient='codex'", stale)[0]["replied"]
+    n_before = q("SELECT COUNT(*) AS n FROM messages")[0]["n"]
+    late = run("codex", "reply", str(stale), "ANSWER: Yes, checked in.", check=False)
+    check("a reply to a closed thread is refused with the reason it was closed and a pointer to send, and nothing is "
+          "stored", late.returncode != 0 and "Superseded by the restart." in late.stderr and "aichord send" in late.stderr
+          and q("SELECT COUNT(*) AS n FROM messages")[0]["n"] == n_before
+          and q("SELECT replied FROM deliveries WHERE message=? AND recipient='codex'", stale)[0]["replied"] == closed_at,
+          late.stdout + late.stderr)
+    asked_twice = int(run("agy", "ask", "--to", "claude", "--no-wait", "Which branch has the cache fix?").stdout
+                      .split("#")[1].split()[0])
+    replied_at = lambda: q("SELECT replied FROM deliveries WHERE message=? AND recipient='claude'",  # noqa: E731
+                           asked_twice)[0]["replied"]
+    run("claude", "reply", str(asked_twice), "ANSWER: The cache-fix branch.")
+    first_reply = replied_at()
+    time.sleep(0.05)
+    run("claude", "reply", str(asked_twice), "ANSWER: Also merged into main since.")
+    check("a second reply in an open thread is sent and keeps the time the question was first answered",
+          first_reply is not None and len(q("SELECT * FROM messages WHERE kind='reply' AND thread=?", asked_twice)) == 2
+          and replied_at() == first_reply, f"{first_reply} {replied_at()}")
 
     # 20. Search.
     out = run("codex", "recall", "oracle")
@@ -558,6 +776,59 @@ with tempfile.TemporaryDirectory() as tmp:
     model_call("The release plan is ready.", lambda: finished("helper-old"))
     check("a helper whose start wasn't seen still counts as the user's work",
           agy_answers()[-2:] == [("Helpers are on it.", planned), ("The release plan is ready.", planned)], agy_answers()[-3:])
+    # 25b. Antigravity writes a task's finish after the PreInvocation of the model call it starts (288 of 288 in three
+    # transcripts), and skips its Stop when a task finishes while agy writes its answer. The response that ended a
+    # call (text, no tool calls) is recorded from the transcript at the next call (once only the "waiting" line before
+    # it was kept); none twice, and never a peer turn's text, even once the turn is the user's again.
+    agy_step("USER_INPUT", "<USER_REQUEST>Size the vault.</USER_REQUEST>")
+    agy("PreInvocation")
+    vault = last_id()
+    model_call("Two helpers are sizing it.", lambda: helpers("helper-v1", "helper-v2"))
+    agy("PreInvocation")  # helper-v1's finish starts a model call, and is written after its PreInvocation
+    finished("helper-v1")
+    agy_step("PLANNER_RESPONSE", "The vault needs 40 ETH.", "MODEL")  # helper-v2 finishes meanwhile: no Stop
+    agy("PreInvocation")
+    finished("helper-v2")
+    agy_step("PLANNER_RESPONSE", "Both helpers agree: 40 ETH.", "MODEL")
+    agy("Stop")
+    check("an answer whose Stop Antigravity skipped, because a helper finished meanwhile, is recorded at the next "
+          "model call, and none twice",
+          agy_answers()[-3:] == [("Two helpers are sizing it.", vault), ("The vault needs 40 ETH.", vault),
+                                 ("Both helpers agree: 40 ETH.", vault)], agy_answers()[-4:])
+    agy_step("USER_INPUT", "<USER_REQUEST>Size the second vault.</USER_REQUEST>")  # a call no finish started
+    agy("PreInvocation")
+    second_vault = last_id()
+    agy_step("PLANNER_RESPONSE", "The second vault needs 25 ETH.", "MODEL")  # a task finishes meanwhile: no Stop
+    agy("PreInvocation")
+    finished("task-v")  # written after the PreInvocation of the call it starts
+    agy_step("PLANNER_RESPONSE", "nothing new", "MODEL")
+    agy("Stop")
+    check("the answer of a call no finish started is recorded too when its Stop is skipped, and the next call's "
+          "'nothing new' isn't",
+          agy_answers()[-1] == ("The second vault needs 25 ETH.", second_vault), agy_answers()[-3:])
+
+    def tool_calls():  # a response that only calls tools
+        with open(transcript, "a") as f:
+            f.write(json.dumps({"type": "PLANNER_RESPONSE", "source": "MODEL", "content": "",
+                                "tool_calls": [{"name": "run_command"}]}) + "\n")
+
+    model_call("A helper checks the oracle.", lambda: helpers("helper-o"))
+    set_sql("UPDATE agents SET turn_from='aichord' WHERE name='agy'")  # a peer's turn: a watch ended for its question
+    agy("PreInvocation")
+    agy_step("PLANNER_RESPONSE", "Replied to codex: the oracle file is oracle.py.", "MODEL")  # its Stop skipped
+    agy("PreInvocation")
+    finished("helper-o")  # the user's helper: the turn is the user's again
+    tool_calls()
+    agy("PreInvocation")
+    finished("helper-x")  # another task finishes while agy runs tools
+    tool_calls()
+    agy("PreInvocation")
+    stopped = agy("Stop")  # ended on tool calls: no text of its own
+    model_call("The oracle is fresh.")
+    check("a peer turn's text is never recorded for the user, neither when a finish makes the turn the user's again "
+          "nor at a stop that ends on tool calls",
+          not q("SELECT 1 FROM messages WHERE kind='answer' AND body LIKE 'Replied to codex: the oracle%'")
+          and agy_answers()[-1][0] == "The oracle is fresh.", agy_answers()[-3:])
     agy_step("USER_INPUT", "<USER_REQUEST>Now the README.</USER_REQUEST>")
     agy("PreInvocation")
     readme = last_id()
@@ -571,7 +842,7 @@ with tempfile.TemporaryDirectory() as tmp:
     flags = lambda: dict(q("SELECT notified, read, replied FROM deliveries WHERE message=? AND recipient='agy'", qid)[0])  # noqa: E731
     so, _ = watch.communicate(timeout=10)
     check("the watch ends with only a hint, even while agy is busy, and marks nothing",
-          "New mail: run aichord inbox" in so and "Is the watch hint enough?" not in so
+          "New mail. It comes with your next step" in so and "Is the watch hint enough?" not in so
           and flags() == {"notified": None, "read": None, "replied": None}, so + str(flags()))
     again = run("agy", "watch")
     check("a new watch gives the same hint while the mail is unread", "New mail" in again.stdout and flags()["notified"] is None, again.stdout)
@@ -622,6 +893,7 @@ with tempfile.TemporaryDirectory() as tmp:
     panes = Path(tmp) / "panes.txt"
     panes.write_text(f"%1\t0\tclaude\t1\t-\t{ROOT}\n%2\t0\tzsh\t2\t-\t{ROOT}\n%3\t0\tagy\t3\t-\t{ROOT}\n")
     set_sql("UPDATE agents SET pane = CASE name WHEN 'claude' THEN '%1' WHEN 'codex' THEN '%2' ELSE '%3' END")
+    set_sql("UPDATE agents SET state='busy' WHERE name='agy'")  # at work (after its watch reminder agy is idle)
     fake = {"TMUX": "fake", "PATH": f"{fakebin}:{os.environ['PATH']}", "FAKE_PANES": str(panes),
             "FAKE_CODEX_LOG": str(Path(tmp) / "codex.log")}
     p = run("agy", "ask", "--to", "claude,codex", "--wait", "30", "Is either of you still there?", env_extra=fake, background=True)
@@ -736,10 +1008,17 @@ with tempfile.TemporaryDirectory() as tmp:
     lbin.mkdir()
     (lbin / "codex").write_text('#!/bin/sh\necho "ARGS $* LAUNCHED $AICHORD_LAUNCHED"\n')
     (lbin / "codex").chmod(0o755)
+    set_sql("INSERT INTO meta(key, value) VALUES('wait_owner:codex', 'a-wait-of-the-old-tool') "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+    left_before = q("SELECT value FROM meta WHERE key='left_sessions:codex'")
     out = run(None, "launch", "codex", "--tool", "codex", "--resume", "s-codex-9",
               env_extra={"PATH": f"{lbin}:{os.environ['PATH']}"})
     row = dict(q("SELECT session_id, state, launched FROM agents WHERE name='codex'")[0])
     tool_path = q("SELECT value FROM meta WHERE key='tool_path:codex'")
+    check("a launch clears the agent's wait stamp and the conversations its tool left (#773)",
+          left_before and left_before[0]["value"] not in ("", "[]")
+          and {r["value"] for r in q("SELECT value FROM meta WHERE key IN ('wait_owner:codex', 'left_sessions:codex')")}
+          == {""}, f"{[dict(r) for r in left_before]}")
     check("a resumed launch keeps the conversation and starts the tool on it",
           row["session_id"] == "s-codex-9" and row["state"] == "starting" and "resume" in out.stdout
           and "s-codex-9 [aichord] Your tool was restarted" in out.stdout, out.stdout + out.stderr + str(row))
@@ -1238,7 +1517,7 @@ with tempfile.TemporaryDirectory() as tmp:
     set_sql("UPDATE deliveries SET notified=1, read=NULL WHERE message=?", announced)
     set_sql("UPDATE agents SET state='busy' WHERE name='codex'")
     run("codex", "read", str(announced))
-    long_q = int(run("claude", "ask", "--to", "codex", "--no-wait", "A long question. " + "x" * 2000).stdout.split("#")[1].split()[0])
+    long_q = int(run("claude", "ask", "--to", "codex", "--no-wait", "A long question. " + "x" * 3500).stdout.split("#")[1].split()[0])
     hook("codex", "codex", "PostToolUse", {"session_id": "s-codex-new", "tool_name": "Bash"})  # shown shortened
     out = hook("codex", "codex", "Stop", {"session_id": "s-codex-new", "stop_hook_active": False})
     reason = json.loads(out.stdout).get("reason", "") if out.stdout.strip() else ""
@@ -1403,7 +1682,7 @@ with tempfile.TemporaryDirectory() as tmp:
     set_sql("UPDATE agents SET state='busy' WHERE name='codex'")  # mail collects while codex works
     run("claude", "send", "--wake", "--to", "codex", "A short note.")
     short = last_id()
-    longs = [int(run("claude", "ask", "--to", "codex", "--no-wait", f"Long question {i}. " + "y" * 2000).stdout.split("#")[1].split()[0])
+    longs = [int(run("claude", "ask", "--to", "codex", "--no-wait", f"Long question {i}. " + "y" * 3500).stdout.split("#")[1].split()[0])
              for i in range(4)]
     set_sql("UPDATE agents SET state='idle' WHERE name='codex'")
     tend("0")
@@ -1893,8 +2172,8 @@ esac
           f"{took_full:.1f} s {full and full.stderr} | {took_empty:.1f} s {empty and empty.stderr}")
 
     # 58. A helper collection that changes nothing ends with "nothing new", which isn't recorded as another answer to
-    # the user (about 170 such answers once piled up). Only a collection aichord started counts: the user's own
-    # request for those words is recorded, and so is a collection that changes the answer.
+    # the user (about 170 such answers once piled up). The user's own request for those words gets its first answer
+    # recorded, and a collection that changes the answer is recorded too.
     set_sql("UPDATE agents SET tool='codex', state='idle', detail='', session_id='s-codex-h', turn_from='' WHERE name='codex'")
     set_sql("INSERT INTO meta(key, value) VALUES('tool_path:codex', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             str(lbin / "codex-q"))
@@ -2061,12 +2340,12 @@ esac
     new = track("fee-controller", "--focus", card_text)
     stale = track("fee-controller", "--rev", "0", "--park", card_text)
     nosource = track("oracle", "An oracle card without a source.")
-    toolong = track("oracle", "#1 " + "x" * 700)
+    toolong = track("oracle", "#1 " + "x" * 1100)
     shown = track("fee-controller").stdout
     check("a track is written with its sources; a stale revision, a card without #N or one too long is refused",
           new.returncode == 0 and "rev 1" in new.stdout and stale.returncode != 0 and "at rev 1, not 0" in stale.stderr
           and "pausing takes priority" in stale.stderr and nosource.returncode != 0 and "#N" in nosource.stderr
-          and toolong.returncode != 0 and "at most 600" in toolong.stderr and "[in focus, rev 1, claude" in shown,
+          and toolong.returncode != 0 and "at most 1000" in toolong.stderr and "[in focus, rev 1, claude" in shown,
           new.stdout + stale.stderr + nosource.stderr + toolong.stderr + shown)
     parked = track("fee-controller", "--rev", "1", "--park")
     run("claude", "track", "--reviewed", str(fees[2]), env_extra=env6)
@@ -2278,7 +2557,7 @@ esac
           started.stdout + started.stderr + failed.stdout + failed.stderr)
     (CONFIG / "rules.md").write_text("Sign nothing.\nKeep commits short.\n")
     ruled = seat_of("codex")
-    (CONFIG / "rules.md").write_text("A long rule. " * 100)
+    (CONFIG / "rules.md").write_text("A long rule. " * 200)
     pointed = seat_of("codex")
     (CONFIG / "rules.md").unlink()
     check("the user's rules reach every agent's start note; a long rules file is pointed to",
@@ -2561,6 +2840,100 @@ esac
     check("only the prompt with the reservation's own tag ends it, in one step; an older tag or none doesn't",
           out.stdout.split() == ["False", "2.0", "True", "''", "False"], out.stdout + out.stderr)
 
+    # 70b. A message answered while the lead's own question was open stays on its list; once that question closed or
+    # aged, the next answer, on anything, was linked to it as the one that followed, more than a day later in one case
+    # (#743). Over an hour old, with an answer of the agent's after it and no fresh question after it, it leaves the
+    # list. That includes a batch, whose one answer is filed under the latest of its messages (#255 and #259, answered
+    # by #263 after #259). A message with no answer after it stays.
+    typed("Is the price feed fresh?")
+    feed = last_id()
+    typed("And the fallback feed?")
+    fallback = last_id()
+    held_ask = int(run("claude", "ask", "--to", "codex", "--no-wait", "Check the feeds' age.", stdin="").stdout
+                   .split("#")[1].split()[0])
+    said("My first view: both fresh. Waiting for codex.")
+    batch_answer = last_answer()
+    held = q("SELECT value FROM meta WHERE key='open_msgs:claude'")[0]["value"]
+    hours_ago = time.time() - 4000
+    for mid in (feed, fallback, held_ask):
+        set_sql("UPDATE messages SET ts=? WHERE id=?", hours_ago, mid)
+    set_sql("INSERT INTO messages(ts, sender, recipients, kind, body) VALUES(?, 'user', 'claude', 'user', ?)",
+            hours_ago, "An old message nobody answered.")
+    unanswered = last_id()
+    set_sql("UPDATE messages SET thread=id WHERE id=?", unanswered)
+    set_sql("UPDATE meta SET value=? WHERE key='open_msgs:claude'", json.dumps([feed, fallback, unanswered]))
+    later_ctx = typed("Unrelated: which branch ships today?")
+    said("The release branch.")
+    links = {r["key"]: r["value"] for r in q("SELECT key, value FROM meta WHERE key LIKE 'next_answer:%'")}
+    check("messages answered while the lead's question was open, over an hour old with no fresh question after them, "
+          "aren't named again or linked to a later unrelated answer, also the first of a batch whose answer was filed "
+          "under the second; an old one with no answer after it still is",
+          batch_answer["thread"] == fallback and held == json.dumps([feed, fallback])
+          and f"haven't finished answering: #{unanswered}." in later_ctx
+          and f"next_answer:{feed}" not in links and f"next_answer:{fallback}" not in links
+          and links.get(f"next_answer:{unanswered}") == str(last_answer()["id"]),
+          f"{batch_answer} {held} {links} {later_ctx[:300]}")
+    run("claude", "close", str(held_ask), "A test of held messages.", stdin="")
+
+    # 70c. A wait is its own (#743). A review left waiting in a background terminal after codex's turn ended marked the
+    # idle agent busy at its end, and nothing woke it for up to 133 minutes. A wait whose agent's turn has ended, whose
+    # tool a restart replaced, or that a newer wait took over takes no mail and leaves the state as it is. The user's
+    # own wait, in a plain shell, has no seat and still works.
+    seat_before = dict(q("SELECT state, detail, launched FROM agents WHERE name='claude'")[0])
+    set_sql("UPDATE agents SET state='busy', detail='', launched=8.0 WHERE name='claude'")
+    pending = int(run("claude", "ask", "--to", "codex,agy", "--no-wait", "Is the gauge capped?", stdin="").stdout
+                  .split("#")[1].split()[0])
+    run("codex", "reply", str(pending), "ANSWER: Capped at 2.", stdin="")
+    probe_wait = ("import importlib.util, os, sys\n"
+                  "spec = importlib.util.spec_from_file_location('aichord', sys.argv[1])\n"
+                  "t = importlib.util.module_from_spec(spec); spec.loader.exec_module(t)\n"
+                  "os.environ.update(AICHORD_AGENT='claude', AICHORD_LAUNCHED='8.0'); conn = t.db(); mode = sys.argv[2]\n"
+                  "real, done = t.claim_unseen, ['']\n"
+                  "def claim(conn, agent, *a, **k):\n"
+                  "    if k.get('waiter') and len(done) == 1:\n"  # between the wait's look and its first claim
+                  "        done.append('')\n"
+                  "        if mode == 'restart':\n"  # a restart, and the new tool's launch
+                  "            conn.execute(\"UPDATE agents SET state='starting', launched=9.0 WHERE name='claude'\")\n"
+                  "        else:\n"  # the Stop hook's first step
+                  "            t.set_state(conn, 'claude', 'idle', detail='')\n"
+                  "        if mode == 'newer':\n"  # the next turn starts, and a newer wait in it
+                  "            t.set_state(conn, 'claude', 'busy'); done.append(t.start_waiting(conn, 'claude', 'again'))\n"
+                  "    return real(conn, agent, *a, **k)\n"
+                  "t.claim_unseen = claim\n"
+                  "t.wait_loop(conn, 'claude', [int(sys.argv[3])], 5)\n"
+                  "if mode == 'restart':\n"  # the replaced tool's next wait
+                  "    t.wait_loop(conn, 'claude', [int(sys.argv[3])], 5)\n"
+                  "r = t.agent_row(conn, 'claude')\n"
+                  "print('STATE', r['state'], r['launched'], t.meta_get(conn, 'wait_owner:claude') == done[-1] != '')\n")
+    unclaimed = lambda: q("SELECT d.notified FROM deliveries d JOIN messages m ON m.id = d.message "  # noqa: E731
+                          "WHERE m.kind = 'reply' AND m.thread = ? AND d.recipient = 'claude'",
+                          pending)[0]["notified"] is None
+    waits = {}
+    for mode in ("stop", "newer", "restart"):
+        out = subprocess.run([PY, "-I", "-c", probe_wait, str(SCRIPT), mode, str(pending)], capture_output=True,
+                             text=True, env=env_card)
+        waits[mode] = (out.stdout.split("STATE")[-1].split(), unclaimed(), out.stdout + out.stderr)
+        set_sql("UPDATE agents SET state='busy', detail='', launched=8.0 WHERE name='claude'")
+        set_sql("UPDATE meta SET value='' WHERE key='wait_owner:claude'")
+    check("a wait whose agent's turn ends (Stop) between its look and its claim takes no mail, stops, and leaves the "
+          "agent idle", waits["stop"][:2] == (["idle", "8.0", "False"], True) and "Stopped waiting" in waits["stop"][2],
+          waits["stop"])
+    check("after a Stop and a newer wait, the old wait takes no mail and its end leaves the newer wait's state and stamp",
+          waits["newer"][:2] == (["waiting", "8.0", "True"], True), waits["newer"])
+    check("a wait whose tool a restart replaced takes no mail and leaves the new launch's state, and the replaced "
+          "tool's next wait doesn't start", waits["restart"][:2] == (["starting", "9.0", "False"], True)
+          and "Stopped waiting" in waits["restart"][2] and "Not waiting" in waits["restart"][2], waits["restart"])
+    user_q = int(run(None, "ask", "--to", "claude", "--no-wait", "Is the build green?", stdin="").stdout
+                 .split("#")[1].split()[0])
+    p = run(None, "wait", str(user_q), "--wait", "20", background=True)
+    time.sleep(1.5)
+    run("claude", "reply", str(user_q), "ANSWER: Green.", stdin="")
+    so, se = p.communicate(timeout=30)
+    check("the user's own wait in a plain shell still works, with no seat of its own",
+          "Green." in so and "All replies are in" in so and not q("SELECT 1 FROM agents WHERE name='user'"), so + se)
+    run("claude", "close", str(pending), "A test of waits.", stdin="")
+    set_sql("UPDATE agents SET state=?, detail=?, launched=? WHERE name='claude'", *seat_before.values())
+
     # 71. Teams of any size (#669): stated at `aichord up` and checked whole first; agents are named after their tool and
     # numbered from 0 (#692); the agents that write code are those in Claude Code, else in Codex; the start note counts
     # the actual peers; a tool's name addresses every agent in it. And changing the team while it runs, from an agent
@@ -2645,7 +3018,9 @@ esac
           out.returncode == 0 and sorted(r["name"] for r in tq("SELECT name FROM agents")) == ["claude-0", "claude-1", "codex-0"]
           and all(f"-n {n} " in started for n in ("claude-0", "claude-1", "codex-0", "log"))
           and "exec " in started and "launch claude-1 --tool claude" in started and "launch codex-0 --tool codex" in started
-          and f"@aichord_agent codex-0 {real_root}" in started and "remain-on-exit on" in started
+          and f"@aichord_agent codex-0 {real_root}" in started
+          and re.search(r"set-option -p -t %10\d+ remain-on-exit failed", started) is not None
+          and "remain-on-exit on" not in started
           and tq("SELECT replied FROM deliveries WHERE message=? AND recipient='agy'", old_q)[0]["replied"] is not None,
           out.stdout + out.stderr + started)
     cards = {n: tseat(n) for n in ("claude-1", "codex-0")}
@@ -2778,6 +3153,14 @@ esac
           and editor.returncode != 0 and "runs in a tab aichord didn't open for it (pane %2)" in editor.stderr
           and tq("SELECT state FROM agents WHERE name='claude-1'")[0]["state"] == "idle",
           left_shell.stdout + left_shell.stderr + editor.stderr + log)
+    tsql("UPDATE agents SET pane='%294' WHERE name='claude-2'")  # its tab closed when the user quit its tool (#738)
+    xlog.unlink(missing_ok=True)
+    self_closed = trun("claude-0", "stop", "claude-2", TMUX_PANE="%1")
+    log = xlog.read_text() if xlog.exists() else ""
+    check("stop on an agent whose tab closed by itself says so, and closes nothing",
+          self_closed.returncode == 0 and "Its tab had already closed." in self_closed.stdout
+          and "didn't open its tab" not in self_closed.stdout and "kill-pane" not in log,
+          self_closed.stdout + self_closed.stderr + log)
 
     tsql("UPDATE agents SET state='gone' WHERE name='agy-1'")
     # a pane split off beside agy-1's (even were it marked), and an earlier closed tab of agy-1's
@@ -2919,6 +3302,134 @@ esac
     out = subprocess.run([PY, "-I", "-c", probe_settings, str(SCRIPT), str(troot)], capture_output=True, text=True, env=xenv_card)
     check("Claude Code's settings file is replaced in one step, leaving no part behind (two Claude Code agents start at once)",
           out.stdout.strip() == "claude-settings.json []", out.stdout + out.stderr)
+
+    # 72. Fixes from the review of recent projects (#792, #803, #804).
+    ROOT8 = Path(tmp) / "proj8"
+    ROOT8.mkdir()
+    env8 = {"AICHORD_ROOT": str(ROOT8)}
+    for name, tool in (("claude", "claude"), ("agy", "agy"), ("codex", "codex")):
+        hook(name, tool, "SessionStart", {"session_id": f"s8-{name}", "source": "startup"}, env_extra=env8)
+    r8 = lambda agent, *a, stdin="", **extra: run(agent, *a, stdin=stdin, env_extra={**env8, **extra}, check=False)  # noqa: E731
+
+    def q8(sql, *p):
+        c = sqlite3.connect(ROOT8 / ".aichord" / "aichord.db")
+        c.row_factory = sqlite3.Row
+        try:
+            return c.execute(sql, p).fetchall()
+        finally:
+            c.close()
+
+    def h8(agent, tool, event, **payload):
+        return hook(agent, tool, event, {"session_id": f"s8-{agent}", **payload}, env_extra=env8)
+
+    newest8 = lambda: q8("SELECT MAX(id) AS n FROM messages")[0]["n"]  # noqa: E731
+    # A bare "nothing new" from any agent, after it has answered that message, isn't another answer
+    h8("claude", "claude", "UserPromptSubmit", prompt="Is the vault full?")
+    full_q = newest8()
+    h8("claude", "claude", "Stop", stop_hook_active=False, last_assistant_message="The vault is full.")
+    h8("claude", "claude", "Stop", stop_hook_active=True, last_assistant_message="Nothing new.")
+    check("a bare 'nothing new' after an answer isn't recorded as another answer, from Claude Code too",
+          [r["body"] for r in q8("SELECT body FROM messages WHERE kind='answer' AND thread=?", full_q)] == ["The vault is full."])
+    # The words agents type: `note`, `reply --no-wait`; a recipient typed without --to is refused, not sent to everyone
+    noted = r8("claude", "note", "--to", "codex", "A note typed as note.")
+    aid = int(r8("codex", "ask", "--to", "claude", "--no-wait", "Which vault?").stdout.split("#")[1].split()[0])
+    replied = r8("claude", "reply", str(aid), "--no-wait", "The main one.")
+    n_before = newest8()
+    misaddressed = [r8("claude", "send", "codex", "Please check the vault."),
+                    r8("claude", "send", stdin="codex: check the vault, please."),
+                    r8("claude", "ask", "--no-wait", "agy, is this right?")]
+    plain_start = r8("claude", "send", "Codex's sandbox blocks the snapshot.")
+    prose = r8("claude", "send", "codex queue is timing out on this machine.")
+    check("`aichord note` sends a note, `reply --no-wait` replies, and a text starting with an agent's name without --to "
+          "is refused with a hint, while a tool's name in a sentence (capitalised, or as its subject) isn't",
+          noted.returncode == 0 and q8("SELECT kind FROM messages WHERE body='A note typed as note.'")[0]["kind"] == "note"
+          and replied.returncode == 0 and q8("SELECT 1 FROM messages WHERE kind='reply' AND body='The main one.'")
+          and all(m.returncode != 0 and "no --to was given" in m.stderr for m in misaddressed)
+          and "--to codex" in misaddressed[0].stderr and "--to team" in misaddressed[1].stderr
+          and plain_start.returncode == 0 and prose.returncode == 0 and newest8() == n_before + 2,
+          noted.stderr + replied.stderr + "".join(m.stderr for m in misaddressed) + plain_start.stderr + prose.stderr)
+    # A coding task (and a review) doesn't wait unless asked; a wait that runs out doesn't invite another one
+    began = time.time()
+    task = r8("codex", "code", "Fix the vault rounding.")
+    took = time.time() - began
+    h8("claude", "claude", "PostToolUse", tool_name="Bash")  # at work: only a working agent waits
+    ran_out = r8("claude", "ask", "--to", "codex", "--wait", "5", "Quick check?")
+    check("a coding task returns at once and says why; a wait that runs out says the replies come anyway",
+          task.returncode == 0 and "reviews and coding tasks take minutes" in task.stdout and took < 10
+          and "Still waiting on: codex" in ran_out.stdout and "no need to wait again" in ran_out.stdout
+          and "keep waiting" not in ran_out.stdout, task.stdout + ran_out.stdout)
+    shown = r8("codex", "read", str(aid)).stdout
+    check("message times carry their zone", re.search(r"\(\d\d:\d\d:\d\d [^)\s]+\)", shown) is not None, shown)
+    # A second aichord watch returns at once (at 1 s, Antigravity put it in the background and its end woke agy), and
+    # agy reminded to start its watch stays idle, so status says it can't be woken
+    watch8 = run("agy", "watch", env_extra=env8, background=True)
+    time.sleep(1.5)
+    began = time.time()
+    twice = r8("agy", "watch")
+    took = time.time() - began
+    watch8.kill()
+    watch8.wait()
+    h8("agy", "agy", "Stop")
+    status8 = r8("claude", "status").stdout
+    check("a second watch returns at once; agy reminded to start its watch stays idle, with no wake-up path in status",
+          "already running" in twice.stdout and took < 0.9
+          and q8("SELECT state FROM agents WHERE name='agy'")[0]["state"] == "idle"
+          and "wake-up path: none (aichord watch is not running)" in status8, f"{took:.2f} s {twice.stdout} {status8}")
+    # The user's standing rules for every project (#804)
+    rule = r8("claude", "rule", "Answer in English, even when the user writes in Russian.")
+    told = q8("SELECT body FROM messages WHERE subject='new standing rule'")
+    card8 = subprocess.run([PY, "-I", "-c", probe_seat, str(SCRIPT), "codex"], capture_output=True, text=True,
+                           env={**env_card, **env8}).stdout
+    listed = r8("codex", "rule").stdout
+    guest_rule = r8(None, "rule", "Something else.", CLAUDECODE="1")
+    guest_reads = r8(None, "rule", CLAUDECODE="1")
+    guest_watch = r8(None, "watch", CLAUDECODE="1")
+    check("aichord rule adds the user's rule to rules.md, tells the team, reaches every start note, and shows the "
+          "rules; a session outside the team can read them but not add one, and can't start a watch",
+          rule.returncode == 0 and "Answer in English" in (CONFIG / "rules.md").read_text() and told
+          and "Answer in English" in told[0]["body"] and "Answer in English" in card8 and "Answer in English" in listed
+          and guest_rule.returncode != 0 and "Something else" not in (CONFIG / "rules.md").read_text()
+          and guest_reads.returncode == 0 and "Answer in English" in guest_reads.stdout
+          and guest_watch.returncode != 0 and "for agents" in guest_watch.stderr,
+          rule.stdout + rule.stderr + listed + guest_rule.stderr + card8[:800])
+    (CONFIG / "rules.md").unlink()
+    # A session aichord didn't start posts as a guest named after its tool, and reads its replies
+    began = time.time()
+    guest_note = r8(None, "send", "--to", "claude", "The re-audit is in reaudit.md.", CLAUDECODE="1")
+    guest_ask = r8(None, "ask", "--to", "codex", "Is the re-audit right?", CLAUDECODE="1")
+    took = time.time() - began
+    gid = int(guest_ask.stdout.split("#")[1].split()[0]) if "#" in guest_ask.stdout else 0
+    answered = r8("codex", "reply", str(gid), "ANSWER: Yes.")
+    thread8 = r8(None, "thread", str(gid), CLAUDECODE="1")
+    refused = [r8(None, *a, CLAUDECODE="1") for a in (("say", "Hi."), ("decide", "Use tabs."), ("close", str(gid), "x"))]
+    check("a session aichord didn't start posts as claude-guest without waiting and reads the replies in the thread; "
+          "nothing is delivered to a guest (two sessions of one tool share its name), and it still can't post as the "
+          "user or change the team's records",
+          guest_note.returncode == 0 and q8("SELECT sender FROM messages WHERE body='The re-audit is in reaudit.md.'")[0]["sender"] == "claude-guest"
+          and guest_ask.returncode == 0 and f"aichord thread {gid}" in guest_ask.stdout and took < 15
+          and "claude-guest: a session outside the team" in answered.stdout and "ANSWER: Yes." in thread8.stdout
+          and not q8("SELECT 1 FROM deliveries WHERE recipient LIKE '%-guest'")
+          and all(r.returncode != 0 and "posts messages as claude-guest" in r.stderr for r in refused),
+          guest_note.stderr + guest_ask.stdout + guest_ask.stderr + answered.stdout + thread8.stdout + "".join(r.stderr for r in refused))
+    # A guest inside Codex's sandbox can wake nobody and has no hook to do it later: its receipt says so
+    c8 = sqlite3.connect(ROOT8 / ".aichord" / "aichord.db")
+    c8.execute("UPDATE agents SET state='idle' WHERE name='claude'")
+    c8.commit()
+    c8.close()
+    boxed = {"CODEX_THREAD_ID": "t-9", "CODEX_SANDBOX": "seatbelt"}
+    boxed_note = r8(None, "send", "--wake", "--to", "claude", "From a sandboxed guest.", **boxed)
+    boxed_ask = r8(None, "ask", "--to", "claude", "A question from a sandboxed guest?", **boxed)
+    r8("codex", "close", str(gid), "Answered.")
+    late = r8("codex", "reply", str(gid), "ANSWER: One more thing.")
+    guest_name = team_of("codex-guest:codex")
+    check("a sandboxed guest is told the idle recipient can't be woken until its next step or a command outside the "
+          "sandbox; a closed guest thread suggests no note to the guest; no agent may be named like a guest",
+          all(r.returncode == 0 and "this session has no aichord hook" in r.stdout and "aichord status" in r.stdout
+              for r in (boxed_note, boxed_ask))
+          and q8("SELECT sender FROM messages WHERE body='From a sandboxed guest.'")[0]["sender"] == "codex-guest"
+          and late.returncode != 0 and "was closed" in late.stderr and "--to claude-guest" not in late.stderr
+          and guest_name.returncode != 0 and "-guest" in guest_name.stderr,
+          boxed_note.stdout + boxed_ask.stdout + late.stderr + guest_name.stderr)
 
 # ---- install and uninstall, in a home folder of their own ---------------------------------------------------------
 with tempfile.TemporaryDirectory() as tmp:

@@ -48,7 +48,7 @@ The user wants the whole team on the work. Unless the request is trivial, ask th
    - The text goes after the options or on stdin, never both: aichord refuses text given twice, and a note or question whose whole text is agent names (recipients typed without `--to`).
    - It says what it saw of each recipient: busy, idle and how it can be woken, or not running. That is what was observed, not a promise of delivery.
    - **It shows the tab of an agent that gives no sign of life:** the last lines of its tmux tab, for one still starting after two minutes or busy without a step for ten, and, when your wait runs out, for each agent that still owes you a reply and has been quiet for 45 seconds. A timer counting means it works. A prompt only the user can answer, a sign-in error or a usage limit means it is blocked: tell the user in your next line, and answer with what you have. Nobody else will notice it.
-   - It waits 90 seconds unless `--wait` says otherwise (at most 540). It stops early when everyone still owing a reply is no longer running; their questions stay open for when they start again.
+   - It waits 90 seconds unless `--wait` says otherwise (at most 540); `aichord review` and `aichord code` don't wait unless `--wait` is given, because reviews and coding take minutes. It stops early when everyone still owing a reply is no longer running; their questions stay open for when they start again. When a wait runs out, don't wait again: the replies reach you anyway.
    - To keep working meanwhile, use `--no-wait`. Don't poll in loops: replies reach you as context between your steps, and wake you when you have stopped. You may end your turn while you wait; the answer you give when the replies arrive is recorded as your answer to the user, after the user's latest message to you.
    - **While your question is open, what you tell the user isn't shown to the agents you wait for,** so your first view doesn't steer them. A question counts as open for an hour; close one you no longer wait for (`aichord close N "why"`).
 5. **Compare their answers with yours.** Decide by evidence, not by votes: one counterexample that reproduces outweighs two approvals. Check what you can check. A reply shortened in your context ("full text: aichord read N") must be opened before you rely on it. If something that matters is disputed, run one rebuttal round, then decide or bring it to the user:
@@ -59,6 +59,7 @@ The user wants the whole team on the work. Unless the request is trivial, ask th
 8. **Record what was decided** in one or two plain sentences: choices that are settled, and the user's standing agreements and settings ("we prefer the 1-second feed"). Progress and status are not decisions; tentative designs stay in notes until one is chosen.
    `aichord decide "All policy fields are settable through a single set_policy_config call."`
    - If it replaces earlier decisions, list them all: `aichord decide --supersedes D3,D5 "..."`. Don't start the text with its own number; aichord adds it.
+   - **The user's standing preferences for every project** ("answer in English", "no dry runs") go in with `aichord rule "..."`, which every agent in every project reads at start, never in your tool's own memory, which no other agent sees. A preference for this project only is a decision.
    - Retire decisions that no longer matter, without a new one in their place: a finished one-off task, an expired window, or a rule this skill already states. `aichord decide --retire D4,D7 "one-off tasks, done"`. They stay in `.aichord/decisions.md`, marked retired.
    - Replaced and retired decisions stop appearing in everyone's session-start note. When the note says older decisions didn't fit, read them, and retire those that no longer matter.
 9. **Keep the research tracks:** one short card per thread of work, so the user's intent survives compaction for everyone. When the user opens, settles, parks or switches a topic, write its card:
@@ -68,7 +69,7 @@ The user wants the whole team on the work. Unless the request is trivial, ask th
    Intent: the oracle address is fixed at deploy (#12); a second oracle only as a fallback (#15, #19).
    EOF
    ```
-   - A card is at most 600 characters: the user's intent in the user's own words, each claim with the message number it rests on. Results, proposals and what is deployed go in a note the card names.
+   - A card is at most 1,000 characters: the user's intent in the user's own words, each claim with the message number it rests on. Results, proposals and what is deployed go in a note the card names.
    - `--focus`, `--park` or `--done`; parked is kept, never deleted. A new card needs no `--rev`; a write based on an older revision is refused with the current card, so fold that in and write again. A status change alone, with no new text, needs a closed stdin (`< /dev/null`) if your shell leaves it open.
    - After folding the user's messages into cards, mark them: `aichord track --reviewed N`. Later messages stay listed under the tracks for everyone.
 10. **A correction after you answered:** if it changes what the user would do, correct your answer at once. Otherwise fold it into your next answer.
@@ -130,8 +131,8 @@ EOF
 
 - **One complete reply per question.** No notes saying you are checking, deriving or preparing the answer, and no preview of findings you will send anyway. Keep your work in progress in a note file; the reply links it.
 - **Send an early note only** for a verified finding that changes what the asker should do right now, or something the asker must supply, and send it with `aichord send --wake`: a note otherwise waits for the recipient's next step. Name the question (#N) and the step to pause or change. Your reply then says whether that finding still holds.
-- **Only `aichord reply N` answers a question** (or `aichord close N` for a whole thread). Ending your turn or sending a note doesn't. If you end a turn after reading a question you haven't answered, you are sent back once to reply or close it.
-- **If you are in Antigravity,** keep `aichord watch` running as a background command. When new mail arrives it ends with "New mail", which wakes you. Run `aichord inbox`, then start the watch again. It refuses to start twice, so restarting is always safe. If it isn't running when you stop, you are reminded once.
+- **Only `aichord reply N` answers a question** (or `aichord close N` for a whole thread). A closed thread takes no more replies: `aichord reply` refuses and shows why it was closed; send new information as a note. Ending your turn or sending a note doesn't. If you end a turn after reading a question you haven't answered, you are sent back once to reply or close it.
+- **If you are in Antigravity,** keep `aichord watch` running as a background command. When new mail arrives it ends with "New mail", which wakes you, and the mail comes with your next step; run `aichord inbox` only if a message there is shortened. Then start the watch again. It refuses to start twice, so restarting is always safe. If it isn't running when you stop, you are reminded once.
 - While answering someone else's question, don't start new `aichord ask` rounds. Answer what you can and say what's missing.
 - If an "[aichord]" line wakes you or starts your session and nothing needs you, reply in one line.
 
@@ -156,8 +157,9 @@ If you are in Codex, Codex's sandbox blocks the connection to tmux, so ask an ag
 ## Changing the team
 
 The user may ask any agent to run another agent, to bring one back, or to stop one. Do it with these commands, never by typing into a tab:
-- **`aichord spawn codex`** starts one more agent in Codex, in a new tab of this team: the first agent in Codex that isn't running comes back in its own conversation, or, if all of them run, the next one starts (codex-1, codex-2, ...). The tab runs only that agent and is named after it; when its tool exits, the tab stays, closed, with its last output. `aichord spawn NAME` or `aichord spawn NAME:TOOL` starts that agent. `--fresh` starts a new agent instead of bringing one back, or, with a NAME, that agent in a new conversation. Tool flags go after `--`, as with `aichord launch`.
+- **`aichord spawn codex`** starts one more agent in Codex, in a new tab of this team: the first agent in Codex that isn't running comes back in its own conversation, or, if all of them run, the next one starts (codex-1, codex-2, ...). The tab runs only that agent and is named after it; when its tool exits with status 0 (the user quitting it at its prompt) the tab closes; on any other status or a signal the tab stays, closed, with its last output. `aichord spawn NAME` or `aichord spawn NAME:TOOL` starts that agent. `--fresh` starts a new agent instead of bringing one back, or, with a NAME, that agent in a new conversation. Tool flags go after `--`, as with `aichord launch`.
 - The others are told it joined, and questions to everyone reach it at once. Tell the user its name and tab. The first agent of a tool in a project may stop at a "trust this folder?" prompt that only the user can answer: if `aichord status` still shows it starting after two minutes, tell the user.
+- **A session aichord didn't start** (Claude Code, Codex or Antigravity run by hand) posts as a guest named after its tool, such as `claude-guest`: it can ask, send, reply, and request code or a review, and reads replies in the thread (`aichord thread N`). Reply to it as to anyone; nothing wakes it.
 - **`aichord stop NAME`** closes the tab aichord opened for it. An agent running in a tab aichord didn't open (the one `aichord up` started in) isn't closed: stop says so, and the user quits its tool there. The agent stays on the team, so `aichord restart` or `aichord spawn NAME` brings it back. `--drop` takes it off the team: questions to everyone and restarts leave it out, and the questions it still owed are closed for it. It refuses an agent at work unless you add `--force`, and an agent can't stop itself.
 - From inside Codex's sandbox neither works (tmux can't be reached): ask an agent in Claude Code or Antigravity, or the user.
 - A team of any mix starts from a shell with `aichord up --team claude,claude,codex,agy` (tools, repeated for more agents in one, or NAME:TOOL).
@@ -202,7 +204,7 @@ Every command answers `--help` with its own usage line.
 | `aichord ask [--to a,b] [--subject S] [--no-wait] [--wait SECONDS]` | Ask; waits 90 seconds for the replies unless `--wait` says otherwise (at most 540) |
 | `aichord wait [N ...] [--wait SECONDS]` | Wait again for replies to your questions |
 | `aichord reply N` | Answer message N (text as arguments or a heredoc) |
-| `aichord send [--to a,b] [--wake]` | A note that needs no reply. It waits for each recipient's next step; `--wake` starts an idle agent's turn for something that can't wait |
+| `aichord send [--to a,b] [--wake]` | A note that needs no reply (`aichord note` works too). It waits for each recipient's next step; `--wake` starts an idle agent's turn for something that can't wait. A text starting with an agent's name needs `--to` |
 | `aichord inbox`, `aichord read N`, `aichord thread N` | Unread messages and unanswered questions; one message; a whole thread |
 | `aichord decide [--supersedes D3,D5] "..."` | Record a numbered decision in `.aichord/decisions.md`, optionally replacing older ones |
 | `aichord decide --retire D3,D5 "why"` | Take decisions out of force without a new one; they stay in decisions.md, marked retired |
@@ -210,7 +212,8 @@ Every command answers `--help` with its own usage line.
 | `aichord track [NAME [--rev R] [--focus\|--park\|--done]]` | List the research tracks, show one, or write one (text as arguments or a heredoc) |
 | `aichord track --reviewed N` | The user's messages through #N are folded into the tracks |
 | `aichord recall <pattern> [--limit N]` | Search every decision and message, newest first |
-| `aichord code` / `aichord review [--base REF] [--include PATH]` | A coding task for the agent that writes code (with several, `--to` names one) / a review request with a snapshot (`--include` limits the untracked files it takes to these paths) |
+| `aichord code` / `aichord review [--base REF] [--include PATH]` | A coding task for the agent that writes code (with several, `--to` names one) / a review request with a snapshot (`--include` limits the untracked files it takes to these paths); neither waits unless `--wait` is given |
+| `aichord rule [TEXT]` | Add one of the user's standing rules for every project, or show them |
 | `aichord spawn TOOL\|NAME[:TOOL] [--fresh] [-- ARGS]`, `aichord stop NAME [--drop] [--force]` | Start one more agent in a new tab of this team, or bring one back; stop one, or take it off the team |
 | `aichord status`, `aichord tail [-n N]` | Who is busy or idle, what's waiting, what the tab of an agent that looks stuck shows; the latest messages (for agents it prints once and stops) |
 | `aichord glossary [add TERM "meaning"]` | Project terms |
