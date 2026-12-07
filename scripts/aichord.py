@@ -687,7 +687,8 @@ def reply_hint(m) -> str:
     """One line: the command and the reply's parts, so each message stays short."""
     if is_review(m):
         return (f"Reply with: aichord reply {m['id']} (VERDICT: PASS, PASS WITH NITS or BLOCK; FINDINGS marked 'Must fix:' "
-                "or 'Suggestion:', with file:line, at most 3 suggestions; CHECKED; NOT CHECKED)")
+                "(what fails, the fix, the check that shows it) or 'Suggestion:', with file:line, at most 3 suggestions; "
+                "CHECKED; NOT CHECKED)")
     return f"Reply with: aichord reply {m['id']} (ANSWER; WHY; EVIDENCE: path:line you opened; NOT CHECKED)"
 
 
@@ -851,7 +852,7 @@ TRACK_LABEL = {"focus": "in focus", "parked": "parked", "done": "done"}
 # The strong model keeps the reasoning and hands bounded jobs to helpers, on the model each job needs: a small one for
 # scouting, summaries and research, the strong one for tougher work.
 HELPER_DUTY = ("Helpers: keep the judgement, the decisive check and your reply; hand bounded jobs to helpers without being "
-               "asked, and pick each one's model for its job. ")
+               "asked, also when you answer another agent's question, and pick each one's model for its job. ")
 
 
 def helper_line(tool: str) -> str:
@@ -1035,10 +1036,12 @@ def seat_card(conn, agent: str, budget: int | None = None, why: str = "") -> str
             + (f": {role}" if (role := role_of(conn, r["name"], r["tool"])) else "")
             + (" (not running now)" if r["state"] == "gone" else "") for r in members]
     peers = sum(r["name"] != agent for r in members)
+    others = "the other agent" if peers == 1 else "both others" if peers == 2 else f"the {peers} others"
     consult = ("you are the only agent on this team, so there is nobody to consult: answer the user yourself." if not peers
-               else "whoever the user types to leads that turn, and asks " + (
-                   "the other agent" if peers == 1 else "both others" if peers == 2 else f"the {peers} others")
-               + " before answering anything that isn't trivial, unless the user says \"solo\".")
+               else f"whoever the user types to leads that turn. Research, scouting and investigation go whole to {others}: "
+               "ask in the first minute, research it yourself with your helpers meanwhile, and merge the answers. Each "
+               "change has one writer; a \"Must fix\" says how to fix it, and the writer confirms the failure and validates "
+               "the fix before applying it. The user's own split or \"solo\" overrides; only trivial requests skip the others.")
     lines = [*me_line, "Team:", *team,
              f"Rules: {consult} Read the aichord skill: {SKILL_DIR / 'SKILL.md'}. "
              "The user's messages to the others reach you as context; act only on what concerns your role. Plain full "

@@ -222,7 +222,8 @@ with tempfile.TemporaryDirectory() as tmp:
     check("review text gives exact diff commands", f"git diff {g('rev-parse', 'HEAD').strip()[:12]} {ref[:12]}" in body, body[:400])
     check("review goes to agy and codex", sorted(r["recipient"] for r in q("SELECT recipient FROM deliveries WHERE message=?", rid)) == ["agy", "codex"])
     out = run("codex", "read", str(rid))
-    check("a review request asks for findings marked Must fix or Suggestion", "'Must fix:' or 'Suggestion:'" in out.stdout
+    check("a review request asks for findings marked Must fix, with the fix and its check, or Suggestion",
+          "'Must fix:' (what fails, the fix, the check that shows it) or 'Suggestion:'" in out.stdout
           and "at most 3 suggestions" in out.stdout, out.stdout[-400:])
 
     # 10. Plain-language warning.
@@ -3025,9 +3026,9 @@ esac
           out.stdout + out.stderr + started)
     cards = {n: tseat(n) for n in ("claude-1", "codex-0")}
     check("every agent of the team is listed in the start note with its role; both Claude Code agents write code, and "
-          "the lead asks the others",
+          "research goes whole to the others",
           "claude-1 (Claude Code): writes all code" in cards["codex-0"] and "codex-0 (Codex): scientific and formal" in cards["claude-1"]
-          and "asks both others" in cards["claude-1"] and "only the helpers of claude-0 and claude-1 edit" in cards["codex-0"],
+          and "go whole to both others" in cards["claude-1"] and "only the helpers of claude-0 and claude-1 edit" in cards["codex-0"],
           cards["codex-0"][:1500])
     out = trun("codex-0", "code", "--no-wait", "Fix the rounding.")
     to_tool = trun("codex-0", "ask", "--to", "claude", "--no-wait", "Both of you?")
@@ -3042,7 +3043,7 @@ esac
     trun("agy-0", "code", "--no-wait", "Fix the rounding.")
     check("without Claude Code, the agent in Codex writes the code, and a coding task goes to it",
           out.returncode == 0 and "codex-0 (Codex): writes all code, tests and HTML artifacts; also scientific" in pair
-          and "asks the other agent" in pair and "only codex-0's helpers edit" in pair
+          and "go whole to the other agent" in pair and "only codex-0's helpers edit" in pair
           and [r["recipient"] for r in tq("SELECT recipient FROM deliveries WHERE message=(SELECT MAX(id) FROM messages)")] == ["codex-0"],
           out.stderr + pair[:1200])
     xlog.unlink(missing_ok=True)
@@ -3063,8 +3064,8 @@ esac
     rows = lambda: "".join(f"%{i}\t0\t{n.split('-')[0]}\t{999990 + i}\t{n}\t{troot}\n" for i, n in enumerate(seven, 1))  # noqa: E731
     xpanes.write_text(rows())
     big, status = tseat("agy-1"), trun(None, "status").stdout
-    check("in a team of seven every agent is listed, the lead asks the 6 others, and status keeps names apart from tools",
-          all(f"  - {n} (" in big for n in seven) and "asks the 6 others" in big
+    check("in a team of seven every agent is listed, research goes whole to the 6 others, and status keeps names apart from tools",
+          all(f"  - {n} (" in big for n in seven) and "go whole to the 6 others" in big
           and re.search(r"claude-1 +Claude Code", status) is not None, big[:1500] + status)
     xlog.unlink(missing_ok=True)
     out = trun("claude-0", "spawn", "codex", TMUX_PANE="%1")

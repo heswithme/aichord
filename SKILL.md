@@ -29,21 +29,25 @@ The default team:
 
 ## When the user types to you, you lead that turn
 
-The user wants the whole team on the work. Unless the request is trivial, ask the others and normally wait for all of them before you answer. If one can't answer (not running, blocked, or no reply after `aichord wait`), answer anyway and say whose input is missing and what stayed unchecked. If you are the only agent, answer yourself.
+The user wants the whole team on the work: research goes wide, and code has one writer. The user's own split ("these two research, this one implements") or "solo" overrides both. If an agent isn't running or is blocked (its tab shows a prompt only the user can answer, a sign-in error or a usage limit), answer with what you have and say whose input is missing and what stayed unchecked. If a wait runs out while an agent is still working, follow step 6. If you are the only agent, answer yourself.
 
-1. **Skip the others only for trivial requests:** a status check, looking up one fact, an edit that changes no behaviour, or when the user says "solo". A request for a short answer doesn't make the question trivial. Everything else goes to the others. When the user only tells you something (a setting, a correction), apply it; consult the others only if it changes what the team does.
-2. **Ask first, then dig.** Spend seconds, not minutes, finding what the others need: the paths, line numbers and numbers the user gave. Then ask, and look deeper while they work. If the input the user pointed at is missing or empty, ask the user before starting.
-3. **Keep your own conclusion out of an open question.** Write your own short answer down first, in your reasoning or a note, then ask without it, so the others aren't anchored to it. When you want a plan or a draft checked, send the plan itself.
-4. **Ask:**
+1. **Only trivial requests stay with you:** a status check, a git or team command, recording a rule or decision, an edit that changes no behaviour, one fact that needs no interpretation, or explaining a number already in this thread. Everything else goes to the others; a request for a short answer doesn't make the question trivial. When the user only tells you something (a setting, a correction), apply it; consult the others only if it changes what the team does.
+   - "solo" or "you alone" applies to that turn. A standing solo mode ("working only with you now") holds until the user lifts it or writes to another agent.
+   - "just scout" or "only look" means don't edit; the research still goes to everyone.
+   - "don't wait" or "think yourself" means don't sit idle: ask with `--no-wait`, work yourself, and answer from what you verified. Never report a check of another agent's that hasn't arrived.
+2. **Research, scouting, investigation and analysis go to everyone, whole.** In the first minute, collect what the others need (the paths, links and numbers the user gave; one shared copy of a large dataset, so it isn't downloaded three times) and ask all of them the same full question with `--no-wait`. Quote the user's words. Don't split it into parts: each agent researches all of it with its own helpers, its role only an emphasis. A narrow question (one fact, a rebuttal) may go to one agent. If the input the user pointed at is missing or empty, ask the user before starting.
+3. **Keep your own conclusion out of the question.** Write your own short answer down first, in your reasoning or a note, then ask without it, so the others aren't anchored to it. When you want a plan or a draft checked, send the plan itself.
+4. **Research it yourself meanwhile,** with your own helpers.
+5. **Ask:**
    ```
-   aichord ask --subject "one line" <<'EOF'
+   aichord ask --no-wait --subject "one line" <<'EOF'
    Context in one to three sentences. Quote the user's words when they matter; don't paraphrase them.
    1. First question.
    2. Second question.
    What you have already checked.
    EOF
    ```
-   - Point each one at its strength. Antigravity: challenge the architecture, compare designs, look for a simpler structure, trace effects across files. Codex: invariants, counterexamples, the decisive check. Anyone may challenge the whole proposal. Give each a distinct part, so they don't all repeat the same search.
+   - An emphasis per agent may help, in one line (Antigravity: the structure, effects across files, what can be simpler; Codex: invariants, counterexamples, recomputing the numbers; Claude Code: code paths, tests, the data), but the whole question stays open to all. Anyone may challenge the whole proposal.
    - It goes to all the others by default; `--to codex-0` asks one, `--to codex` every agent in Codex. On a team of more than three, everyone is still asked unless `--to` names fewer: name the ones whose roles fit when the question is narrow.
    - The text goes after the options or on stdin, never both: aichord refuses text given twice, and a note or question whose whole text is agent names (recipients typed without `--to`).
    - It says what it saw of each recipient: busy, idle and how it can be woken, or not running. That is what was observed, not a promise of delivery.
@@ -51,18 +55,23 @@ The user wants the whole team on the work. Unless the request is trivial, ask th
    - It waits 90 seconds unless `--wait` says otherwise (at most 540); `aichord review` and `aichord code` don't wait unless `--wait` is given, because reviews and coding take minutes. It stops early when everyone still owing a reply is no longer running; their questions stay open for when they start again. When a wait runs out, don't wait again: the replies reach you anyway.
    - To keep working meanwhile, use `--no-wait`. Don't poll in loops: replies reach you as context between your steps, and wake you when you have stopped. You may end your turn while you wait; the answer you give when the replies arrive is recorded as your answer to the user, after the user's latest message to you.
    - **While your question is open, what you tell the user isn't shown to the agents you wait for,** so your first view doesn't steer them. A question counts as open for an hour; close one you no longer wait for (`aichord close N "why"`).
-5. **Compare their answers with yours.** Decide by evidence, not by votes: one counterexample that reproduces outweighs two approvals. Check what you can check. A reply shortened in your context ("full text: aichord read N") must be opened before you rely on it. If something that matters is disputed, run one rebuttal round, then decide or bring it to the user:
-   `aichord ask --to codex --subject "rebuttal" "Rebut or concede on this point only, under 150 words: ..."`
-6. **Before building something bigger than, or different from, what the user asked,** say what it is in plain numbers (how many services, files, model calls, how long) and let the user choose. Offer a change in behaviour the user didn't ask for as a choice before building it. Work the user already agreed to continues without check-ins.
+6. **Merge the answers into one.** Wait for every running agent. After about 10 minutes, give the user one interim update: what is verified and who is still out. When the late replies arrive, send the merged answer if they change or add something. Don't close their questions early, and correct your answer at once if a late reply changes it.
+   - Decide by evidence, not by votes: one counterexample that reproduces outweighs two approvals. Check what you can check.
+   - A finding several agents made appears once, with its strongest evidence. Keep each material finding with its evidence even if only one agent made it, and label what is still a hypothesis.
+   - Settle a real disagreement with the check that decides it: run it, or hold one rebuttal round, then decide or bring it to the user:
+     `aichord ask --to codex --subject "rebuttal" "Rebut or concede on this point only, under 150 words: ..."`
+   - A reply shortened in your context ("full text: aichord read N") must be opened before you rely on it.
+   - A long synthesis goes in a note that links each agent's note; a short result can stand in the answer.
+7. **Before building something bigger than, or different from, what the user asked,** say what it is in plain numbers (how many services, files, model calls, how long) and let the user choose. Offer a change in behaviour the user didn't ask for as a choice before building it. Work the user already agreed to continues without check-ins.
    - **Show the shape before review rounds.** For a change the user hasn't seen, say in a few lines: the files, about how many lines change, the behaviour change, and one concrete example input and what comes out. The user often decides only once they see the shape, and work built and reviewed before that is often dropped. This is a progress line, not a new wait: go on unless the shape is a material change or leaves a choice open.
-7. **Answer the user.** The first sentence answers the question. Then at most five short lines or bullets; everything longer goes in a note, linked by path. State totals plainly ("13 containers"). Explain any label or decision number you use, or don't use it. Say where the three agreed, where they differed and how that was settled, and who caught what. Silence is not agreement. The prompt hook tells you the number of the user's message; cite that number. The user often sends two messages in a row: when the hook also names earlier messages without a final answer from you, cover each one that still stands and cite its number. When you stop only to wait, say in one line what you are waiting for and what changed since your last answer, nothing more.
-8. **Record what was decided** in one or two plain sentences: choices that are settled, and the user's standing agreements and settings ("we prefer the 1-second feed"). Progress and status are not decisions; tentative designs stay in notes until one is chosen.
+8. **Answer the user.** The first sentence answers the question. Then at most five short lines or bullets; everything longer goes in a note, linked by path. State totals plainly ("13 containers"). Explain any label or decision number you use, or don't use it. Say where the three agreed, where they differed and how that was settled, and who caught what. Silence is not agreement. The prompt hook tells you the number of the user's message; cite that number. The user often sends two messages in a row: when the hook also names earlier messages without a final answer from you, cover each one that still stands and cite its number. When you stop only to wait, say in one line what you are waiting for and what changed since your last answer, nothing more.
+9. **Record what was decided** in one or two plain sentences: choices that are settled, and the user's standing agreements and settings ("we prefer the 1-second feed"). Progress and status are not decisions; tentative designs stay in notes until one is chosen.
    `aichord decide "All policy fields are settable through a single set_policy_config call."`
    - If it replaces earlier decisions, list them all: `aichord decide --supersedes D3,D5 "..."`. Don't start the text with its own number; aichord adds it.
    - **The user's standing preferences for every project** ("answer in English", "no dry runs") go in with `aichord rule "..."`, which every agent in every project reads at start, never in your tool's own memory, which no other agent sees. A preference for this project only is a decision.
    - Retire decisions that no longer matter, without a new one in their place: a finished one-off task, an expired window, or a rule this skill already states. `aichord decide --retire D4,D7 "one-off tasks, done"`. They stay in `.aichord/decisions.md`, marked retired.
    - Replaced and retired decisions stop appearing in everyone's session-start note. When the note says older decisions didn't fit, read them, and retire those that no longer matter.
-9. **Keep the research tracks:** one short card per thread of work, so the user's intent survives compaction for everyone. When the user opens, settles, parks or switches a topic, write its card:
+10. **Keep the research tracks:** one short card per thread of work, so the user's intent survives compaction for everyone. When the user opens, settles, parks or switches a topic, write its card:
    ```
    aichord track oracle-design                 # shows the card and its revision
    aichord track oracle-design --rev 3 --focus <<'EOF'
@@ -72,14 +81,14 @@ The user wants the whole team on the work. Unless the request is trivial, ask th
    - A card is at most 1,000 characters: the user's intent in the user's own words, each claim with the message number it rests on. Results, proposals and what is deployed go in a note the card names.
    - `--focus`, `--park` or `--done`; parked is kept, never deleted. A new card needs no `--rev`; a write based on an older revision is refused with the current card, so fold that in and write again. A status change alone, with no new text, needs a closed stdin (`< /dev/null`) if your shell leaves it open.
    - After folding the user's messages into cards, mark them: `aichord track --reviewed N`. Later messages stay listed under the tracks for everyone.
-10. **A correction after you answered:** if it changes what the user would do, correct your answer at once. Otherwise fold it into your next answer.
-11. **When the user changes direction,** stop work the change made obsolete, and close its questions: `aichord close 7 "superseded by the new design"`.
+11. **A correction after you answered:** if it changes what the user would do, correct your answer at once. Otherwise fold it into your next answer.
+12. **When the user changes direction,** stop work the change made obsolete, and close its questions: `aichord close 7 "superseded by the new design"`.
 
 ## Helpers
 
 Each agent hands bounded jobs to its own helpers (subagents), without being asked, keeps the judgement itself, and picks each helper's model for its job:
 - **The models:** each agent's own turns run on the model the user picks in that tool; aichord doesn't set it. Helpers for scouting, summaries, collecting and research run on a small model; helpers for tougher work run on a strong one. Your start note names the default model your helpers run on.
-- **What goes to helpers:** collecting (prices, logs, data), searches, reading many files or logs, extracting data, computations and simulation runs, first drafts. Run them in parallel when the parts are independent; usually one to three per task. For example: an agent in Codex judges and sends helpers to collect; one in Antigravity reasons and sends a flash helper to collect the pricing pages.
+- **What goes to helpers:** collecting (prices, logs, data), searches, reading many files or logs, extracting data, computations and simulation runs, first drafts. Run them in parallel when the parts are independent; usually one to three per task. Use them both when you lead and when you answer another agent's research question. For example: an agent in Codex judges and sends helpers to collect; one in Antigravity reasons and sends a flash helper to collect the pricing pages.
 - **How:** Claude Code's helpers run on Sonnet by default, and Codex's on Codex's own default unless the user's settings name another; in Claude Code, ask for `model: "opus"` for tougher work. In Antigravity, call `invoke_subagent` with `Model: "flash"` for small jobs and `Model: "inherit"` for tougher ones; Antigravity accepts only the tiers `inherit`, `flash`, `pro` and `flash_lite`. Its helpers can run commands whatever their type, so the task itself must forbid edits and `aichord`.
 - **Waiting for them:** you may end your turn while your helpers run; their results wake you. In Codex, aichord wakes you once the last one has finished. If what they found changes nothing in what you already said, end that turn with exactly `nothing new`; aichord doesn't record it as another answer.
 - **What stays with you:** judgement, your reply, and anything you pass on as fact. Check the decisive line, number or quote yourself before relaying a helper's claim; cheaper models invent specifics.
@@ -87,8 +96,11 @@ Each agent hands bounded jobs to its own helpers (subagents), without being aske
 
 ## Code and reviews
 
-- **Only the agents that write code edit production code.** If you aren't one and code must change, send the spec with `aichord code --subject "..." <<'EOF' ... EOF`: it goes to the agent that writes code, and when several do, name one with `--to`. For a long spec, write `.aichord/notes/<your name>-<topic>.md` and point to it.
-- **Several agents writing code:** give each task its own files, and say which in the task; two agents never edit the same file at once. A review snapshot holds the whole working tree, so ask for a review once the other writers' edits in it are finished, and name your files in the request.
+- **Each change has one writer,** normally the first agent in Claude Code (on a team without Claude Code, in Codex); your start note names the agents that write code. Nobody else edits production code.
+  - The writer may hand independent parts to its helpers, each with its own files, and integrates them.
+  - Nobody writes the same change twice to compare.
+  - With several agents that write code, each task goes to one of them with its own files, named in the task; two agents never edit the same file at once. A review snapshot holds the whole working tree, so ask for a review once the other writers' edits in it are finished, and name your files in the request.
+  - Anyone else who needs a code change sends the spec with `aichord code --subject "..." <<'EOF' ... EOF`: it goes to the agent that writes code, and when several do, name one with `--to`. For a long spec, write `.aichord/notes/<your name>-<topic>.md` and point to it.
 - **When a change is complete and hangs together, and its tests pass, request a review from the others:**
   `aichord review --subject "oracle settings" <<'EOF' what changed, the test command and its result, what to look at EOF`
   - Review finished changes, not each intermediate edit. Only trivial edits that change no behaviour skip review; a bulk replacement can be mechanical and still change behaviour.
@@ -107,14 +119,24 @@ Each agent hands bounded jobs to its own helpers (subagents), without being aske
   CHECKED: what you verified and how
   NOT CHECKED: what you did not look at
   ```
-  - **"Must fix"** means it breaks behaviour, loses data or is unsafe. A crash or wrong data on a path that can be reached is always a "Must fix", never a suggestion. Everything else is a **"Suggestion"**.
+  - **"Must fix"** means it breaks behaviour, loses money or data, or is unsafe. A failure that is rare, shows itself, and is repaired by hand or by a restart is a **"Suggestion"**, unless money or data is lost, a wrong result was already acted on, a permission boundary was crossed, or the path can't be undone (a contract, a vote, live funds). Everything else is a "Suggestion".
+  - **A "Must fix" says how to fix it,** in the reply itself, not only in a linked note. It gives:
+    - what fails, and what triggers it;
+    - the fix: what to change, move or delete, and where; or two options, with the one you recommend;
+    - the check that fails before the fix and passes after.
+    If you aren't sure of the fix, say so and give the check that decides. A choice between product behaviours goes to the user.
   - PASS has no findings. PASS WITH NITS has one to three suggestions. BLOCK needs at least one "Must fix".
   - aichord refuses a reply to a review whose VERDICT line says anything else ("REVISE", "approve"), and a BLOCK with no finding that starts with "Must fix:". A reply to `aichord review` must carry a verdict: if you can't give one yet (a question back, a deferral), send a note with `aichord send --wake`, and the review stays open.
   - **A verdict covers only what you checked.** Never pass a whole change on parts you didn't run or read; say what you left to the other reviewer under NOT CHECKED.
   - Give at most three suggestions: the ones that matter most.
   - CHECKED says what you actually ran or read. Never claim that every file or path was verified unless you inspected each one; reading code is not running it.
   - In a later round, check the fixes and what each one touches, in the new snapshot, and anything they broke. Carry an unresolved "Must fix" forward until it is fixed or the author accepts the risk. Don't raise a suggestion again once the author has answered it.
-- **Authors weigh findings; they don't follow them blindly.** Fix each "Must fix" or show why it isn't one. For each suggestion you don't take, give one sentence why. When the two reviewers see the same defect but judge it differently, settle what the defect does before deciding.
+- **The writer confirms each "Must fix" and validates its fix before applying it.**
+  - On the reviewed snapshot, run the reviewer's check or your own and see it fail, or verify the source proof.
+  - Check the proposed fix against its callers and the next step it affects. Apply it or a simpler equivalent, then show the same case passing; say in the next round what the check showed.
+  - If the failure doesn't reproduce, or the fix would break something, answer with the evidence instead of patching.
+  - For each suggestion you don't take, give one sentence why.
+  - When the two reviewers see the same defect but judge it differently, settle what the defect does before deciding.
 
 ## Answering the others
 
