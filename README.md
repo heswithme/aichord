@@ -10,7 +10,7 @@ aichord lets several AI coding agents work on one project, each in its own tool 
 | agy-0 | Antigravity CLI | big-picture architecture, specs and cross-checks |
 | codex-0 | Codex CLI | scientific and formal review: math, invariants, edge cases |
 
-Any other mix works too, such as three agents in Claude Code, two in Codex and two in Antigravity, or one Codex alone (see "Start"). Each agent is named after its tool and numbered from 0. You type to whichever agent you want. That agent leads the turn and consults the others through the `aichord` command, and the others see your messages too. An agent's name says nothing about its model: you choose the model inside each tool. Everything said and decided is stored in `.aichord/` in the project.
+Any other mix works too, such as three agents in Claude Code, two in Codex and two in Antigravity, or one Codex alone (see "Start"). An agent in [omp](https://omp.sh) (oh-my-pi) can join any team for fast scouting and wide research with many helpers in parallel (`aichord spawn omp`, or `omp` in `--team`); it isn't in the default team. Each agent is named after its tool and numbered from 0. You type to whichever agent you want. That agent leads the turn and consults the others through the `aichord` command, and the others see your messages too. An agent's name says nothing about its model: you choose the model inside each tool. Everything said and decided is stored in `.aichord/` in the project.
 
 The whole tool is one Python file, `scripts/aichord.py`, using only the standard library; its tests are in `tests/test_core.py` (`uv run --no-project python tests/test_core.py`). `SKILL.md` holds the agents' instructions; this file is for you.
 
@@ -24,7 +24,7 @@ The whole tool is one Python file, `scripts/aichord.py`, using only the standard
 
 - macOS with tmux.
 - Python 3.11 or newer. macOS's own `python3` is 3.9, so use uv or install a newer Python.
-- Claude Code (2.1.224 or later, for its message socket), Codex CLI and Antigravity CLI, each signed in and on your PATH as `claude`, `codex` and `agy`.
+- Claude Code (2.1.224 or later, for its message socket), Codex CLI and Antigravity CLI, each signed in and on your PATH as `claude`, `codex` and `agy`. omp (19.4.8 or later) only if you add an agent in it: on your PATH as `omp`, with a model set up in its own settings.
 - `~/.local/bin` on your PATH.
 - git in the project, for review snapshots. A project without git works, but `aichord review` can't take a snapshot there.
 
@@ -101,6 +101,9 @@ Tools compact a long conversation into a summary, and a summary loses detail. ai
 | Claude Code | Shown between its steps (hook) | The sender posts the mail to the session's message socket, which starts a turn |
 | Codex | Shown between its steps (hook) | The sender runs `codex queue`, whose prompt carries the mail |
 | Antigravity | Added before its next model call (hook) | Its own `aichord watch`, a background command, ends with "New mail" and wakes it; the mail comes with its next model call |
+| omp | Shown between its steps (aichord's extension) | The sender posts the mail to a socket aichord's extension opens in the session, which starts a turn |
+
+omp's hooks are an extension file, `scripts/aichord-omp.ts`, that `aichord launch` loads into the session with `-e`, together with the skill (`--skill`); nothing is installed in omp's own settings. The extension calls the same hook as the other tools, and opens a socket readable only by you that speaks Claude Code's message protocol.
 
 The command that stores a question, a reply, a review request, a coding task or a message of yours wakes each idle recipient once, by that tool's one path. A note (`aichord send`) waits for the recipient's next step unless it is sent with `--wake`, because Claude Code puts a long notice under every message that arrives on its socket.
 - **One wake-up at a time.** A wake-up takes the mail and a reservation in one step, and nothing wakes that agent again until the wake-up's own prompt starts its turn. Claude Code can accept a wake-up and never deliver it, so there the reservation also ends when the agent's next turn does, and the end of that turn shows the mail. A failed wake-up puts the mail back and is tried again 30 seconds later, by whichever aichord command runs next. One whose turn hasn't started after 15 minutes is reported as stalled in `aichord status` and `.aichord/runtime/wake.log`, not repeated, because Codex may first spend minutes compacting a long conversation. Typing anything in that agent's tab starts its turn.
@@ -169,6 +172,8 @@ All settings are optional, in `~/.aichord/config.json`:
 - **Each hook starts a short Python process** (about 20 ms), on every tool call.
 - **Antigravity compacts long conversations early,** at about 256,000 tokens whatever the model's window (see [Antigravity CLI issue 1245](https://github.com/google-antigravity/antigravity-cli/issues/1245)). It has no compaction hook, so aichord notices the compaction in its conversation record. After any compaction aichord re-sends the start note and the recent discussion, and tells the agent to re-read files before citing them.
 - **Roles are kept by instructions only.** Only the instructions in `SKILL.md` keep each agent to its role (for example, that only the agents in Claude Code edit code); nothing in the tools enforces them.
+- **omp signs in however you set it up.** aichord launches the `omp` you configured and never touches its sign-in. Local models and API keys are fine. omp can also sign in with consumer subscriptions (Claude, ChatGPT, Antigravity), and for Claude it presents itself as Claude Code: Anthropic's terms don't allow that, and the others restrict it.
+- **omp has no pre-compaction hook,** so its compaction summary isn't told what to keep; after a compaction it gets the start note again, as Codex does. A fresh omp settings folder opens a first-run setup screen that only you can answer.
 - **Several agents writing code share one working tree.** Nothing stops two of them editing the same file; the instructions give each task its own files. A review snapshot holds the whole tree, including another writer's unfinished edits.
 
 ## License

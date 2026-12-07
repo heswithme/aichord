@@ -54,16 +54,18 @@ from pathlib import Path
 
 SCRIPT = Path(__file__).resolve()
 SKILL_DIR = SCRIPT.parent.parent
+OMP_EXTENSION = SCRIPT.parent / "aichord-omp.ts"  # omp's hooks are an extension file in the session, not commands
 
 TEAM = {"claude": "claude", "agy": "agy", "codex": "codex"}  # the default team: agent name -> tool
-TOOL_LABEL = {"claude": "Claude Code", "agy": "Antigravity", "codex": "Codex"}
-WRITER_TOOLS = ("claude", "codex", "agy")  # the agents that write code are those in the first of these on the team
+TOOL_LABEL = {"claude": "Claude Code", "agy": "Antigravity", "codex": "Codex", "omp": "omp"}
+WRITER_TOOLS = ("claude", "codex", "agy", "omp")  # the agents that write code are those in the first of these on the team
 RESERVED_NAMES = {"user", "all", "team", "others"}  # words aichord reads as recipients
 # Each agent's job comes with its tool, whatever model runs in it.
 ROLES = {
     "agy": "big-picture architecture, specs and cross-checks; explains things in plain English",
     "claude": "writes all code, tests and HTML artifacts",
     "codex": "scientific and formal advisor: math, invariants, edge cases, adversarial review",
+    "omp": "fast scouting, collecting and wide research, with many helpers in parallel",
 }
 WAIT_SECONDS = 90      # one `aichord wait` call; stays under Claude Code's 2-minute default shell limit
 INLINE_LIMIT = 3000    # bodies up to this many characters are shown in full in hook context (at 1,500, Antigravity
@@ -239,7 +241,8 @@ def own_rules() -> str:
     return f"The user's standing rules ({path}): {text}" if text else ""
 
 
-SESSION_ENV = {"claude": "CLAUDE_CODE_SESSION_ID", "codex": "CODEX_THREAD_ID", "agy": "ANTIGRAVITY_CONVERSATION_ID"}
+SESSION_ENV = {"claude": "CLAUDE_CODE_SESSION_ID", "codex": "CODEX_THREAD_ID", "agy": "ANTIGRAVITY_CONVERSATION_ID",
+               "omp": "PI_SESSION_ID"}
 
 
 def confirm_session(conn) -> None:
@@ -342,7 +345,7 @@ def not_from_user(text: str, tool: str = "", data: dict | None = None) -> bool:
 # session aichord didn't launch. Such a session once ran `aichord ask`, and its question went out as the user's.
 # They detect, they don't prove: a plain shell sets none of them.
 TOOL_SESSION_VARS = {"CLAUDECODE": "claude", "CLAUDE_CODE_SESSION_ID": "claude", "CODEX_THREAD_ID": "codex",
-                     "ANTIGRAVITY_CONVERSATION_ID": "agy"}
+                     "ANTIGRAVITY_CONVERSATION_ID": "agy", "PI_SESSION_ID": "omp"}
 # What such a session may do, as a guest named after its tool: post messages. Refused outright, it left the user to
 # copy its work across by hand.
 GUEST_COMMANDS = ("ask", "code", "review", "send", "reply")
@@ -601,7 +604,7 @@ def read_body(args, names_of=None) -> str:
 COMMON_TERMS = set("""
 OK API APIs CLI JSON SQL SQLite HTTP HTTPS URL URLs PR PRs CI UI UX HTML CSS JS TS ID IDs SHA EVM RPC TODO MCP
 SSH TCP UDP IO CPU GPU RAM OS USD EUR UTC PDF CSV YAML TOML MD ERC EIP AMM APY APR LP ETH BTC USDC USDT NFT
-DAO README AWS LLM AI ML GB MB KB TB ms CEST CET PST EST NB FAQ VS CLAUDE AGY CODEX AGENTS GEMINI SKILL STATE
+DAO README AWS LLM AI ML GB MB KB TB ms CEST CET PST EST NB FAQ VS CLAUDE AGY CODEX OMP AGENTS GEMINI SKILL STATE
 MODEL VERDICT CONFIDENCE ANSWER WHY EVIDENCE CRUX CHECKED NOT PASS BLOCK NITS WITH NONE ASK NOTE FINDINGS EOF
 x86 arm64 utf8 sha256 v1 v2 v3 H1 H2 3D 2D
 """.split())
@@ -843,7 +846,7 @@ def digest(conn, agent: str, limit: int = CONTEXT_LIMIT) -> str:
 # Codex 0.169 at most 10,000 bytes; past that each gives the agent only a preview and a file path it isn't asked to
 # read (code.claude.com/docs/en/hooks.md; Codex's source). Antigravity took 18,336 characters whole. A
 # 17,621-character note once reached claude as a 2,000-character preview, and an idea of the user's was lost with it.
-HOOK_BUDGET = {"claude": 9000, "codex": 9000, "agy": 24000}
+HOOK_BUDGET = {"claude": 9000, "codex": 9000, "agy": 24000, "omp": 9000}
 MAIL_ROOM = 1500  # kept for new mail when the start note is shown
 TRACK_MAX = 1000  # characters in one research track; details go in a note it links to (600 was the most common
                   # refusal: 28 cards of 604 to 1,374 characters in a week)
@@ -865,6 +868,9 @@ def helper_line(tool: str) -> str:
     if tool == "codex":
         return HELPER_DUTY + (f"Your spawn_agent subagents run on {model} by default." if model else
                               "Your spawn_agent subagents run on Codex's default model.")
+    if tool == "omp":
+        return HELPER_DUTY + ("Your task tool's subagents run on the models of omp's own settings "
+                              "(~/.omp/agent/config.yml); run several at once for independent parts.")
     return HELPER_DUTY + ("Call invoke_subagent with Model \"flash\" (the cheap tier) for scouting, summaries, collecting "
                           "and research, and Model \"inherit\" (your own model) for tougher work; this version accepts "
                           "only inherit, flash, pro and flash_lite. Helpers can run commands, so their task must say what "
@@ -1966,6 +1972,9 @@ HOOK_EVENTS = {
     # Antigravity drops the output of its after-tool and after-model-call hooks, so aichord doesn't use them; mail
     # reaches agy before its next model call instead. Events not listed here answer with nothing to do.
     "agy": {"SessionStart": "start", "PreInvocation": "agy_pre", "Stop": "stop"},
+    # omp runs aichord's extension (aichord-omp.ts) in its session, which calls the hook with omp's event names.
+    "omp": {"session_start": "start", "before_agent_start": "prompt", "tool_result": "tool", "session_stop": "stop",
+            "session_compact": "compacted", "session_shutdown": "end"},
 }
 
 
@@ -2167,11 +2176,14 @@ def handle_hook(tool: str, ev: str, agent: str, data: dict) -> int:
             conn.execute("ROLLBACK")
             raise
         row = agent_row(conn, agent)
-    if tool == "claude":  # where aichord wakes this session: Claude Code (2.1.224 and later) tells every hook
-        sock = os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET", "")
+    if tool in ("claude", "omp"):  # where aichord wakes this session: Claude Code (2.1.224 and later) tells every
+        # hook; omp's aichord extension opens a socket of its own that speaks the same protocol, and names it
+        sock, token = ((os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET", ""), os.environ.get("CLAUDE_CODE_MESSAGING_TOKEN", ""))
+                       if tool == "claude" else (str(data.get("socket") or ""), str(data.get("socket_token") or "")))
         if sock and meta_get(conn, f"socket:{agent}") != sock:
             meta_set(conn, f"socket:{agent}", sock)
-            meta_set(conn, f"socket_token:{agent}", os.environ.get("CLAUDE_CODE_MESSAGING_TOKEN", ""))
+            meta_set(conn, f"socket_token:{agent}", token)
+    if tool == "claude":
         # and the settings folder this session reads, for the check that a wake-up would be delivered
         config = os.environ.get("CLAUDE_CONFIG_DIR") or str(Path.home() / ".claude")
         if meta_get(conn, f"claude_config:{agent}") != config:
@@ -2207,7 +2219,7 @@ def handle_hook(tool: str, ev: str, agent: str, data: dict) -> int:
             meta_set(conn, f"seated:{agent}", "")
             if source == "clear":  # an emptied conversation needs the recent discussion too
                 meta_set(conn, f"reground:{agent}", "launched")
-        if tool == "claude" and source in ("startup", "", "resume", "clear"):
+        if tool in ("claude", "omp") and source in ("startup", "", "resume", "clear"):
             set_state(conn, agent, "idle", detail="")
         tend(conn, skip=agent)  # this agent's own mail comes with the note below
         return emit(tool, "start", context())
@@ -2272,7 +2284,7 @@ def stop_hook(conn, tool: str, agent: str, row, data: dict) -> int:
        wakes the agent (post), never neither.
     3. New mail makes the turn carry on; so does a question it read in this launch and hasn't answered (once).
     4. agy is reminded once to start its watch if none runs."""
-    if tool == "claude" and meta_get(conn, f"wake_pending:{agent}"):
+    if tool in ("claude", "omp") and meta_get(conn, f"wake_pending:{agent}"):
         end_lost_wake(conn, agent)
     answer = last_answer_of(tool, data)
     if tool == "agy" and row["turn_from"] == "user":
@@ -2618,9 +2630,9 @@ def wake(conn, a, retry_now: bool = False) -> None:
       aichord command.
     agy wakes itself: its `aichord watch` ends once mail is stored."""
     name, tool = a["name"], a["tool"]
-    if tool not in ("claude", "codex") or (tool == "codex" and not a["session_id"]) or in_sandbox():
+    if tool not in ("claude", "codex", "omp") or (tool == "codex" and not a["session_id"]) or in_sandbox():
         return
-    if tool == "claude" and claude_unwakeable(conn, name):
+    if (tool == "claude" and claude_unwakeable(conn, name)) or (tool == "omp" and not meta_get(conn, f"socket:{name}")):
         return
     last = float(meta_get(conn, f"last_wake:{name}") or 0)
     if meta_get(conn, f"wake_error:{name}") and not retry_now and now() - last < WAKE_RETRY:
@@ -2901,6 +2913,9 @@ def launch_command(name: str, tool: str, root: Path, extra: list[str], resume: s
         helpers = ["-c", f"agents.default_subagent_model={json.dumps(model)}"] if model else []
         return ["codex", *(["resume"] if resume else []), *codex_hook_flags(), *helpers, *extra,
                 *([resume] if resume else []), prompt]
+    if tool == "omp":  # the skill comes with the launch, so nothing of aichord's is installed in omp's settings
+        return ["omp", "-e", str(OMP_EXTENSION), "--skill", str(SKILL_DIR), "--append-system-prompt",
+                identity_prompt(name, tool, role), *(["--resume", resume] if resume else []), *extra, prompt]
     return agy_launch_command(name, root, extra, resume, prompt)
 
 
@@ -2934,7 +2949,7 @@ def cmd_launch(args) -> None:
     name = args.name
     tool = args.tool or (agent_row(conn, name) or {"tool": ""})["tool"] or default_tool(name)
     if not tool:
-        sys.exit(f"aichord: which tool should {name} run in? Pass --tool claude|agy|codex.")
+        sys.exit(f"aichord: which tool should {name} run in? Pass --tool claude|agy|codex|omp.")
     if shutil.which(tool) is None:
         sys.exit(f"aichord: {tool} is not on PATH.")
     resume = getattr(args, "resume", "") or ""
@@ -2981,6 +2996,8 @@ def cmd_launch(args) -> None:
                        capture_output=True)
     env = {**os.environ, "AICHORD_AGENT": name, "AICHORD_ROOT": str(root), "AICHORD_TOOL": tool,
            "AICHORD_LAUNCHED": repr(launched)}
+    if tool == "omp":  # how omp's aichord extension runs the hook
+        env["AICHORD_HOOK_CMD"] = aichord_cmd()
     model = helper_model(tool) if tool == "claude" else ""
     if model:  # its helpers' default model; one helper can still ask for another, and a variable already set wins
         env.setdefault("CLAUDE_CODE_SUBAGENT_MODEL", model)
@@ -3323,7 +3340,7 @@ def parse_team(spec) -> list[tuple[str, str]]:
         team.append((name, tool))
     if problems or not team:
         sys.exit("aichord up: nothing was started. " + ("; ".join(problems) + "." if problems else "The team is empty.")
-                 + " The tools are claude, agy and codex; for example --team claude,claude,codex or --team lead:claude,math:codex.")
+                 + " The tools are claude, agy, codex and omp; for example --team claude,claude,codex or --team lead:claude,math:codex.")
     return team
 
 
@@ -3468,7 +3485,7 @@ def cmd_spawn(args) -> None:
         tool = rows[name]["tool"] if name in rows else default_tool(name)
     if tool not in TOOL_LABEL:
         sys.exit(f"aichord spawn: which tool should {name} run in? Write aichord spawn {name}:TOOL (tools: claude, agy, "
-                 "codex), or name a tool: aichord spawn codex.")
+                 "codex, omp), or name a tool: aichord spawn codex.")
     if check_name(name):
         sys.exit(f"aichord spawn: {check_name(name)}")
     a = rows.get(name)
@@ -3741,6 +3758,10 @@ def wake_path(a, conn=None) -> str:
         if not a["session_id"]:
             return "none yet (codex queue needs the session's first turn)"
         how = "codex queue"
+    elif a["tool"] == "omp":
+        if conn is not None and not meta_get(conn, f"socket:{name}"):
+            return "none yet (its message socket is recorded at its next hook)"
+        how = "its message socket"
     else:
         why = claude_unwakeable(conn, name) if conn is not None else ""
         if why:
@@ -4155,7 +4176,7 @@ The user:
                                                          the tool
   aichord stop NAME [--drop] [--force]                     stop an agent and close the tab aichord opened for it;
                                                          --drop takes it off the team; --force stops one that works
-  aichord launch NAME [--tool claude|agy|codex] [--resume ID] [-- ARGS]   start one agent in the current pane
+  aichord launch NAME [--tool claude|agy|codex|omp] [--resume ID] [-- ARGS]   start one agent in the current pane
   aichord say [--to a,b] TEXT                              post to the team as the user
 An AI agent's session that aichord didn't start posts as a guest (claude-guest, codex-guest, agy-guest): ask, send,
 reply, code and review, nothing else; it reads the replies with aichord thread N.

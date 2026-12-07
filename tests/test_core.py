@@ -32,7 +32,7 @@ FAILS: list[str] = []
 # leak in: a simulated claude with the real session's socket would post into that real session.
 CLEAN_ENV = {k: v for k, v in os.environ.items() if not k.startswith("CLAUDE_CODE_") and k not in (
     "CLAUDECODE", "AICHORD_AGENT", "AICHORD_TOOL", "AICHORD_LAUNCHED", "CODEX_THREAD_ID", "ANTIGRAVITY_CONVERSATION_ID", "TMUX",
-    "TMUX_PANE")}
+    "TMUX_PANE", "PI_SESSION_ID", "PI_SESSION_FILE", "AICHORD_HOOK_CMD")}
 
 
 def run(agent, *args, stdin=None, env_extra=None, check=True, background=False):
@@ -3461,6 +3461,87 @@ with tempfile.TemporaryDirectory() as tmp:
           gone.returncode == 0 and not (home / ".local" / "bin" / "aichord").exists() and not links["claude"].is_symlink()
           and not links["codex"].is_symlink() and links["agy"].is_dir() and "aichord" not in entry and "other" in entry,
           gone.stdout + gone.stderr)
+
+    # 71. omp (oh-my-pi): aichord's extension (scripts/aichord-omp.ts) calls the hook with omp's event names and the
+    # socket it opened, and turns the answer, in Claude Code's format, into omp's return values. A mailed idle omp agent
+    # is woken through that socket, a launch loads the extension and the skill, and a session aichord didn't start
+    # posts as omp-guest.
+    OROOT = Path(tmp) / "omp-proj"
+    OROOT.mkdir()
+
+    def orun(agent, *args, stdin=None, env_extra=None):
+        env = {**CLEAN_ENV, "AICHORD_ROOT": str(OROOT), "TMUX_PANE": "", **({"AICHORD_AGENT": agent} if agent else {}),
+               **(env_extra or {})}
+        return subprocess.run([PY, "-I", str(SCRIPT), *args], cwd=OROOT, env=env, input=stdin, capture_output=True,
+                              text=True, timeout=120)
+
+    osock = FakeSocket(SOCKDIR / "omp.sock")
+    via = {"socket": osock.path, "socket_token": "tok-omp"}
+    ohook = lambda event, payload: orun("omp-0", "hook", "omp", event, stdin=json.dumps({"session_id": "s-omp", **via, **payload}))  # noqa: E731
+    orun("claude-0", "hook", "claude", "SessionStart", stdin=json.dumps({"session_id": "s-oc", "source": "startup"}))
+    start = context(ohook("session_start", {"source": "startup"}))
+    first = context(ohook("before_agent_start", {"prompt": "[aichord] You were just started by aichord."}))
+
+    def oq(sql, *p):
+        c = sqlite3.connect(OROOT / ".aichord" / "aichord.db")
+        c.row_factory = sqlite3.Row
+        try:
+            return c.execute(sql, p).fetchall()
+        finally:
+            c.close()
+
+    check("omp's session start gives the start note, with omp's role and helpers, and claude-0 still writes the code; "
+          "aichord's first prompt isn't the user's",
+          "You are omp-0, running in omp" in start and "omp-0 (omp): fast scouting" in start
+          and "Your task tool's subagents" in start and "only claude-0's helpers edit" in start
+          and not oq("SELECT 1 FROM messages WHERE kind='user'"), start[:1500] + first)
+    ohook("before_agent_start", {"prompt": "Scout the repository."})
+    ohook("tool_result", {"tool_name": "bash"})
+    busy = dict(oq("SELECT state, detail FROM agents WHERE name='omp-0'")[0])
+    ohook("session_stop", {"last_assistant_message": "Found three things."})
+    said = [dict(r) for r in oq("SELECT sender, recipients, kind, body FROM messages WHERE kind IN ('user', 'answer') ORDER BY id")]
+    check("the user's prompt to omp is recorded, its tool steps mark it busy, and its final text is its answer",
+          said == [{"sender": "user", "recipients": "omp-0", "kind": "user", "body": "Scout the repository."},
+                   {"sender": "omp-0", "recipients": "user", "kind": "answer", "body": "Found three things."}]
+          and busy == {"state": "busy", "detail": "last used bash"}
+          and oq("SELECT state FROM agents WHERE name='omp-0'")[0]["state"] == "idle", f"{said} {busy}")
+    out = orun("claude-0", "send", "--wake", "--to", "omp-0", "Mail for omp.")
+    check("an idle omp agent is woken through the socket its extension opened, with the mail and its token",
+          len(osock.frames) == 1 and osock.frames[0][0] == {"type": "auth", "token": "tok-omp"}
+          and osock.texts()[0].startswith("[aichord] New messages for you (wake-up ") and "Mail for omp." in osock.texts()[0]
+          and "omp-0: busy, woken by aichord" in out.stdout, f"{osock.frames} {out.stdout}")
+    ohook("before_agent_start", {"prompt": osock.texts()[0]})
+    orun("claude-0", "send", "--to", "omp-0", "A note between steps.")
+    between = context(ohook("tool_result", {"tool_name": "read"}))
+    orun("claude-0", "ask", "--no-wait", "--to", "omp-0", "Mail at the stop.")
+    stop = json.loads(ohook("session_stop", {"last_assistant_message": "Read the mail."}).stdout or "{}")
+    check("the wake-up's own prompt ends its reservation; mail comes between steps, and at the stop omp is told to go on",
+          not oq("SELECT value FROM meta WHERE key='wake_pending:omp-0' AND value != ''")
+          and "A note between steps." in between and stop.get("decision") == "block" and "Mail at the stop." in stop.get("reason", ""),
+          f"{between} {stop}")
+    ohook("session_compact", {})
+    again = context(ohook("tool_result", {"tool_name": "bash"}))
+    ohook("session_shutdown", {})
+    check("after omp compacts, its next step gets the start note again; its shutdown marks it gone",
+          "You are omp-0, running in omp" in again and oq("SELECT state FROM agents WHERE name='omp-0'")[0]["state"] == "gone",
+          again[:600])
+    probe_omp = ("import importlib.util, sys, json\n"
+                 "spec = importlib.util.spec_from_file_location('aichord', sys.argv[1])\n"
+                 "t = importlib.util.module_from_spec(spec); spec.loader.exec_module(t)\n"
+                 "print(json.dumps([t.launch_command('omp-0', 'omp', t.Path('.'), ['--thinking', 'low'], r, 'go', 'scout')"
+                 " for r in ('', 'sess-1')]))\n")
+    fresh, resumed = json.loads(subprocess.run([PY, "-I", "-c", probe_omp, str(SCRIPT)], capture_output=True, text=True,
+                                               env=env_card).stdout)
+    ext = str(SCRIPT.parent / "aichord-omp.ts")
+    check("an omp launch loads aichord's extension and the skill, with the agent's identity, and resumes by its session id",
+          fresh[:5] == ["omp", "-e", ext, "--skill", str(SCRIPT.parent.parent)] and "--resume" not in fresh
+          and fresh[-3:] == ["--thinking", "low", "go"] and "Your role: scout." in fresh[6]
+          and resumed[7:9] == ["--resume", "sess-1"] and Path(ext).exists(), f"{fresh} {resumed}")
+    out = orun(None, "send", "--to", "omp-0", "From a session aichord didn't start.", env_extra={"PI_SESSION_ID": "s-other"})
+    check("an omp session aichord didn't start posts as omp-guest",
+          out.returncode == 0 and oq("SELECT sender FROM messages ORDER BY id DESC LIMIT 1")[0]["sender"] == "omp-guest",
+          out.stdout + out.stderr)
+    osock.close()
 
 print()
 print("ALL PASSED" if not FAILS else f"{len(FAILS)} FAILED: {', '.join(FAILS)}")

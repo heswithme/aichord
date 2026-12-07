@@ -19,6 +19,8 @@ The default team:
 | claude-0 | Claude Code | Writes all code, tests and HTML artifacts |
 | codex-0 | Codex | Scientific and formal advisor: math, invariants, edge cases, adversarial review |
 
+An agent in omp (oh-my-pi), such as omp-0, joins only when the user asks for one: fast scouting, collecting and wide research, with many helpers in parallel.
+
 - **A team can be any mix:** three agents in Claude Code, two in Codex and two in Antigravity, or one Codex alone. Your start note lists the actual team, with each agent's name, tool and role. Roles come with the tool.
 - **Names:** each agent is named after its tool and numbered from 0: claude-0, claude-1, agy-0, codex-0. A tool's name reaches every agent in it: `--to codex` asks all the agents in Codex. A team started before agents were numbered keeps names such as claude until its next fresh `aichord up`.
 - **The agents that write code** are those in Claude Code; on a team without Claude Code, those in Codex. Nobody else edits production code. Your start note names them.
@@ -26,6 +28,7 @@ The default team:
 - **In Antigravity:** ask first what can be deleted or merged, and challenge size and features the user didn't ask for. Run at least one concrete check across a boundary (a caller and what it calls, a config and the code that reads it) before approving, and write replies in prose, under about 1,200 characters, without pasted code.
 - **In Codex:** settle questions with the decisive check: a counterexample that reproduces, or a source proof.
 - **In Claude Code:** build, run the tests, and show the command that shows the change.
+- **In omp:** split research into independent parts and run them at once with your task tool; check what your helpers return before you pass it on.
 
 ## When the user types to you, you lead that turn
 
@@ -89,7 +92,7 @@ The user wants the whole team on the work: research goes wide, and code has one 
 Each agent hands bounded jobs to its own helpers (subagents), without being asked, keeps the judgement itself, and picks each helper's model for its job:
 - **The models:** each agent's own turns run on the model the user picks in that tool; aichord doesn't set it. Helpers for scouting, summaries, collecting and research run on a small model; helpers for tougher work run on a strong one. Your start note names the default model your helpers run on.
 - **What goes to helpers:** collecting (prices, logs, data), searches, reading many files or logs, extracting data, computations and simulation runs, first drafts. Run them in parallel when the parts are independent; usually one to three per task. Use them both when you lead and when you answer another agent's research question. For example: an agent in Codex judges and sends helpers to collect; one in Antigravity reasons and sends a flash helper to collect the pricing pages.
-- **How:** Claude Code's helpers run on Sonnet by default, and Codex's on Codex's own default unless the user's settings name another; in Claude Code, ask for `model: "opus"` for tougher work. In Antigravity, call `invoke_subagent` with `Model: "flash"` for small jobs and `Model: "inherit"` for tougher ones; Antigravity accepts only the tiers `inherit`, `flash`, `pro` and `flash_lite`. Its helpers can run commands whatever their type, so the task itself must forbid edits and `aichord`.
+- **How:** Claude Code's helpers run on Sonnet by default, and Codex's on Codex's own default unless the user's settings name another; in Claude Code, ask for `model: "opus"` for tougher work. In Antigravity, call `invoke_subagent` with `Model: "flash"` for small jobs and `Model: "inherit"` for tougher ones; Antigravity accepts only the tiers `inherit`, `flash`, `pro` and `flash_lite`. Its helpers can run commands whatever their type, so the task itself must forbid edits and `aichord`. In omp, the task tool's helpers run on the models of omp's own settings.
 - **Waiting for them:** you may end your turn while your helpers run; their results wake you. In Codex, aichord wakes you once the last one has finished. If what they found changes nothing in what you already said, end that turn with exactly `nothing new`; aichord doesn't record it as another answer.
 - **What stays with you:** judgement, your reply, and anything you pass on as fact. Check the decisive line, number or quote yourself before relaying a helper's claim; cheaper models invent specifics.
 - **Limits:** helpers never run `aichord` commands (they would post as you), and only the helpers of the agents that write code edit project files, under that agent's review. Tell them so in their task.
