@@ -32,7 +32,7 @@ FAILS: list[str] = []
 # leak in: a simulated claude with the real session's socket would post into that real session.
 CLEAN_ENV = {k: v for k, v in os.environ.items() if not k.startswith("CLAUDE_CODE_") and k not in (
     "CLAUDECODE", "AICHORD_AGENT", "AICHORD_TOOL", "AICHORD_LAUNCHED", "CODEX_THREAD_ID", "ANTIGRAVITY_CONVERSATION_ID", "TMUX",
-    "TMUX_PANE", "PI_SESSION_ID", "PI_SESSION_FILE", "AICHORD_HOOK_CMD")}
+    "TMUX_PANE", "PI_SESSION_ID", "PI_SESSION_FILE", "AICHORD_HOOK_CMD", "GROK_SESSION_ID", "GROK_AGENT")}
 
 
 def run(agent, *args, stdin=None, env_extra=None, check=True, background=False):
@@ -210,12 +210,15 @@ with tempfile.TemporaryDirectory() as tmp:
     # 9. Review snapshot: includes new files, leaves the working tree and staging area alone.
     (ROOT / "a.txt").write_text("two\n")
     (ROOT / "new_contract.vy").write_text("# new\n")
+    (ROOT / ".env").write_text("dummy\n")
+    (ROOT / ".env.local").write_text("dummy\n")
     status_before = g("status", "--porcelain")
     out = run("claude", "review", "--no-wait", "--subject", "milestone 1", stdin="Changed a.txt, added new_contract.vy.")
     rid = int(out.stdout.split("#")[1].split()[0])
     ref = q("SELECT ref FROM messages WHERE id=?", rid)[0]["ref"]
     check("snapshot contains the new untracked file", g("show", f"{ref}:new_contract.vy") == "# new\n")
     check("snapshot contains the modified file", g("show", f"{ref}:a.txt") == "two\n")
+    check("snapshot skips untracked environment files", ".env" not in g("ls-tree", "-r", "--name-only", ref))
     check("working tree and staging area untouched", g("status", "--porcelain") == status_before, g("status", "--porcelain"))
     check("snapshot kept by a aichord ref", "refs/aichord/review-1" in g("for-each-ref", "refs/aichord/"))
     body = q("SELECT body FROM messages WHERE id=?", rid)[0]["body"]
@@ -266,7 +269,7 @@ with tempfile.TemporaryDirectory() as tmp:
     check("a failed wake-up puts the mail back, leaves the agent idle, and the receipt says it failed",
           d == {"notified": None, "read": None} and q("SELECT state FROM agents WHERE name='claude'")[0]["state"] == "idle"
           and "the last wake-up" in out.stdout and "failed" in out.stdout, f"{d} {out.stdout}")
-    sock = FakeSocket(SOCKDIR / "claude.sock")
+    failed_at = q("SELECT value FROM meta WHERE key='last_wake:claude'")[0]["value"]
     probe_tend = ("import importlib.util, sys\n"
                   "spec = importlib.util.spec_from_file_location('aichord', sys.argv[1])\n"
                   "t = importlib.util.module_from_spec(spec); spec.loader.exec_module(t)\n"
@@ -274,6 +277,11 @@ with tempfile.TemporaryDirectory() as tmp:
     env_card = {**CLEAN_ENV, "AICHORD_ROOT": str(ROOT)}
     tend = lambda retry="0", extra=None: subprocess.run([PY, "-I", "-c", probe_tend, str(SCRIPT), retry], capture_output=True,  # noqa: E731
                                                         text=True, env={**env_card, **(extra or {})})
+    retry = tend()
+    check("no new wake reservation while the socket is missing",
+          retry.returncode == 0 and q("SELECT value FROM meta WHERE key='last_wake:claude'")[0]["value"] == failed_at,
+          retry.stderr)
+    sock = FakeSocket(SOCKDIR / "claude.sock")
     tend("3600")
     waited = len(sock.frames)
     tend("0")
@@ -747,6 +755,9 @@ with tempfile.TemporaryDirectory() as tmp:
     agy("PreInvocation")
     asked = last_id()
     pause = model_call("Three helpers are drafting it.", lambda: started("task-1", "aichord watch"), lambda: helpers("helper-a"))
+    check("idle agent shows background work while still able to receive mail",
+          any("agy " in line and "idle" in line and "background work pending" in line
+              for line in run("codex", "status").stdout.splitlines()))
     run("codex", "send", "--wake", "--to", "agy", "A note that arrives while agy waits for its helpers.")
     hint, _ = watch.communicate(timeout=10)  # agy is idle, so its watch ends with the hint
     run("agy", "inbox")
@@ -758,6 +769,13 @@ with tempfile.TemporaryDirectory() as tmp:
           pause.stdout.strip() == "{}" and "New mail" in hint, pause.stdout + hint)
     check("the user's answers are recorded across a pause with peer mail in it, and the peer reply is not",
           agy_answers()[-2:] == [("Three helpers are drafting it.", asked), ("The spec is in notes/spec.md.", asked)], agy_answers())
+    run("claude", "inbox")
+    set_sql("UPDATE deliveries SET notified=NULL, read=NULL WHERE recipient='claude' AND message IN "
+            "(SELECT id FROM messages WHERE thread=? AND kind='answer')", asked)
+    digest = context(hook("claude", "claude", "PostToolUse", {"session_id": "s-claude", "tool_name": "Bash"}))
+    check("only the latest peer answer appears automatically and the earlier one remains in inbox",
+          "The spec is in notes/spec.md." in digest and "Three helpers are drafting it." not in digest
+          and "Three helpers are drafting it." in run("claude", "inbox").stdout, digest)
     before = agy_answers()
     model_call("Two helpers are checking codex's question.", lambda: finished("conv/task-2"), lambda: helpers("helper-b"))
     model_call("Replied to codex with what the helpers found.", lambda: finished("helper-b"),
@@ -3264,6 +3282,20 @@ esac
           quick.stdout.strip().splitlines()[-1:] == ["idle"], quick.stdout + quick.stderr)
 
     count_before = q("SELECT value FROM meta WHERE key IN ('review_count', 'last_review_commit') ORDER BY key")
+    linked = Path(tmp) / "linked"
+    g("worktree", "add", "-q", "--detach", str(linked), ref)
+    review_cmd = [PY, "-I", str(SCRIPT), "review", "--to", "codex"]
+    def linked_review(*args):
+        return subprocess.run([*review_cmd, *args, "Review this change."], cwd=linked, capture_output=True,
+                              text=True, env={**env_card, "AICHORD_AGENT": "claude"})
+    wrong = linked_review()
+    check("a linked checkout cannot accidentally snapshot the root", wrong.returncode != 0
+          and "outside the project checkout" in wrong.stderr, wrong.stderr)
+    pinned = linked_review("--base", "HEAD^", "--head", "HEAD")
+    pin = q("SELECT ref, body FROM messages WHERE kind='review' ORDER BY id DESC LIMIT 1")[0]
+    check("review resolves HEAD in the linked checkout without taking a snapshot",
+          pinned.returncode == 0 and pin["ref"] == ref and "Review commit" in pin["body"]
+          and f"git diff {g('rev-parse', ref + '^').strip()[:12]} {ref[:12]}" in pin["body"], pinned.stderr)
     bad_base = run("claude", "review", "--no-wait", "--base", "no-such-ref", stdin="A review on a base that isn't there.",
                    check=False)
     count_after = q("SELECT value FROM meta WHERE key IN ('review_count', 'last_review_commit') ORDER BY key")
@@ -3542,6 +3574,169 @@ with tempfile.TemporaryDirectory() as tmp:
           out.returncode == 0 and oq("SELECT sender FROM messages ORDER BY id DESC LIMIT 1")[0]["sender"] == "omp-guest",
           out.stdout + out.stderr)
     osock.close()
+
+    # 72. Grok: it reads Claude Code's hook format but drops what SessionStart and UserPromptSubmit print (a live check
+    # with Grok 1.0.122), so the start note, the number of the user's message and mail come with a tool's result or
+    # at the end of a turn. It wakes itself with `aichord watch`, as Antigravity does, and reports the watch's end as
+    # a prompt of its own. A launch loads aichord's hooks as a plugin folder for that launch only.
+    GROOT = Path(tmp) / "grok-proj"
+    GROOT.mkdir()
+
+    def grun(agent, *args, stdin=None, env_extra=None, background=False):
+        env = {**CLEAN_ENV, "AICHORD_ROOT": str(GROOT), "TMUX_PANE": "", **({"AICHORD_AGENT": agent} if agent else {}),
+               **(env_extra or {})}
+        cmd = [PY, "-I", str(SCRIPT), *args]
+        if background:
+            return subprocess.Popen(cmd, cwd=GROOT, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, text=True)
+        return subprocess.run(cmd, cwd=GROOT, env=env, input=stdin, capture_output=True, text=True, timeout=120)
+
+    def gq(sql, *p):
+        c = sqlite3.connect(GROOT / ".aichord" / "aichord.db")
+        c.row_factory = sqlite3.Row
+        try:
+            return c.execute(sql, p).fetchall()
+        finally:
+            c.close()
+
+    ghook = lambda event, payload: grun("grok-0", "hook", "grok", event, stdin=json.dumps({"sessionId": "s-grok", "session_id": "s-grok", **payload}))  # noqa: E731
+    grun("claude-0", "hook", "claude", "SessionStart", stdin=json.dumps({"session_id": "s-gc", "source": "startup"}))
+    silent = [ghook("SessionStart", {"source": "new"}).stdout]
+    grun("claude-0", "send", "--to", "grok-0", "A note stored before grok started.")
+    silent.append(ghook("UserPromptSubmit", {"prompt": "[aichord] Your session has started. Run `aichord status` now."}).stdout)
+    start = context(ghook("PostToolUse", {"toolName": "run_terminal_command", "tool_name": "run_terminal_command"}))
+    check("grok's start and prompt hooks print nothing and take no mail; its first tool result brings the start note, with "
+          "grok's role, its helpers, the watch and the waiting note; aichord's first prompt isn't the user's",
+          silent == ["", ""] and "You are grok-0, running in Grok" in start and "grok-0 (Grok): information search" in start
+          and "spawn_subagent" in start and "block_until_ms 0" in start and "A note stored before grok started." in start
+          and "only claude-0's helpers edit" in start and not gq("SELECT 1 FROM messages WHERE kind='user'"), str(silent) + start[:1500])
+    ghook("UserPromptSubmit", {"prompt": "What is being said about the fork?"})
+    numbered = context(ghook("PostToolUse", {"toolName": "web_search", "tool_name": "web_search"}))
+    busy = dict(gq("SELECT state, detail FROM agents WHERE name='grok-0'")[0])
+    watching = {"id": "t1", "type": "shell", "status": "running", "command": "aichord watch"}
+    first_stop = json.loads(ghook("Stop", {"reason": "end_turn", "lastAssistantMessage": "Three threads, linked.",
+                                           "backgroundTasks": []}).stdout or "{}")
+    ghook("Stop", {"reason": "end_turn", "lastAssistantMessage": "Watch started.", "stopHookActive": True,
+                   "backgroundTasks": [watching]})
+    said = [dict(r) for r in gq("SELECT sender, recipients, kind, body FROM messages WHERE kind IN ('user', 'answer') ORDER BY id")]
+    uid = gq("SELECT id FROM messages WHERE kind='user'")[0]["id"]
+    check("the user's prompt to grok is recorded and its number comes with the next tool result; its final text is its "
+          "answer; without a watch it is told once, at its stop, to start one",
+          said == [{"sender": "user", "recipients": "grok-0", "kind": "user", "body": "What is being said about the fork?"},
+                       {"sender": "grok-0", "recipients": "user", "kind": "answer", "body": "Three threads, linked."}]
+          and f"This is the user's message #{uid}." in numbered and busy == {"state": "busy", "detail": "last used web_search"}
+          and first_stop.get("decision") == "block" and "aichord watch" in first_stop.get("reason", "")
+          and dict(gq("SELECT state, detail FROM agents WHERE name='grok-0'")[0]) == {"state": "idle", "detail": ""},
+          f"{said} {numbered} {busy} {first_stop}")
+    watch = grun("grok-0", "watch", background=True)
+    time.sleep(1.5)
+    status = grun(None, "status").stdout
+    out = grun("claude-0", "ask", "--no-wait", "--to", "grok-0", "What does X say about the release?")
+    ended = watch.communicate(timeout=20)[0]
+    ghook("UserPromptSubmit", {"promptId": "task-completed-t1", "prompt": "<system-reminder>\nBackground task \"t1\" "
+                                                                          "completed (exit code: 0).\n</system-reminder>"})
+    mail = context(ghook("PostToolUse", {"toolName": "get_command_or_subagent_output"}))
+    ghook("Stop", {"reason": "end_turn", "lastAssistantMessage": "Replied to claude-0.", "backgroundTasks": [watching]})
+    check("an idle grok agent wakes itself: its watch ends on new mail, the finished watch's prompt isn't the user's, the "
+          "mail comes with the next tool result, and that turn's final text isn't an answer to the user",
+          "wake-up path: aichord watch" in status and "wake-up path: aichord watch" in out.stdout and "New mail" in ended
+          and "What does X say about the release?" in mail and len(gq("SELECT 1 FROM messages WHERE kind='user'")) == 1
+          and gq("SELECT turn_from FROM agents WHERE name='grok-0'")[0]["turn_from"] == "aichord"
+          and not gq("SELECT 1 FROM messages WHERE body='Replied to claude-0.'"), f"{status} {out.stdout} {ended} {mail}")
+    grun("claude-0", "send", "--wake", "--to", "grok-0", "Mail at the stop.")
+    at_stop = json.loads(ghook("Stop", {"reason": "end_turn", "lastAssistantMessage": "Done.", "backgroundTasks": []}).stdout or "{}")
+    ghook("PostCompact", {"trigger": "auto"})
+    again = context(ghook("PostToolUse", {"toolName": "read_file"}))
+    helper = ghook("PostToolUse", {"toolName": "grep", "subagentType": "explore", "agent_type": "explore"}).stdout
+    ghook("SessionEnd", {"reason": "shutdown"})
+    late = ghook("Stop", {"reason": "shutdown"}).stdout
+    check("mail found at grok's stop makes its turn go on; after a compaction its next tool result brings the start note "
+          "again; a helper's hooks are ignored; the session's end marks it gone, and the Stop fired after it changes nothing",
+          at_stop.get("decision") == "block" and "Mail at the stop." in at_stop.get("reason", "")
+          and "You are grok-0, running in Grok" in again and helper == "" and late == ""
+          and gq("SELECT state FROM agents WHERE name='grok-0'")[0]["state"] == "gone", f"{at_stop} {again[:300]} {helper} {late}")
+    # A background command grok started on the user's work finishes after a peer's turn came in between: its turn goes
+    # on with the user's work, in either order with the watch's own end (codex-0's finding in #923).
+    for n, watch_first in ((1, True), (2, False)):
+        ghook("SessionStart", {"source": "resume"})
+        job, wt = {"id": f"job{n}", "type": "subagent", "status": "running", "description": "collect"}, {**watching, "id": f"w{n}"}
+        ghook("UserPromptSubmit", {"prompt": f"Collect the sources, round {n}."})
+        ghook("Stop", {"reason": "end_turn", "lastAssistantMessage": f"Waiting for sources {n}.", "backgroundTasks": [wt, job]})
+        gq("SELECT 1")
+        c = sqlite3.connect(GROOT / ".aichord" / "aichord.db")
+        c.execute("INSERT INTO meta(key,value) VALUES('watch_ended:grok-0','aichord') ON CONFLICT(key) DO UPDATE SET value='aichord'")
+        c.commit()
+        c.close()
+        done = lambda t: ghook("UserPromptSubmit", {"promptId": f"{'subagent' if t.startswith('job') else 'task'}-completed-{t}", "prompt": "<system-reminder>\nBackground "  # noqa: E731
+                                                                 f"task \"{t}\" completed (exit code: 0).\n</system-reminder>"})
+        if watch_first:
+            done(f"w{n}")
+            ghook("Stop", {"reason": "end_turn", "lastAssistantMessage": f"Peer reply {n}.", "backgroundTasks": [job]})
+            done(f"job{n}")
+            ghook("Stop", {"reason": "end_turn", "lastAssistantMessage": f"Final answer {n}.", "backgroundTasks": []})
+        else:
+            done(f"job{n}")
+            ghook("Stop", {"reason": "end_turn", "lastAssistantMessage": f"Final answer {n}.", "backgroundTasks": [wt]})
+            done(f"w{n}")
+            ghook("Stop", {"reason": "end_turn", "lastAssistantMessage": f"Peer reply {n}.", "backgroundTasks": []})
+    answers = [r["body"] for r in gq("SELECT body FROM messages WHERE kind='answer' AND body LIKE '%answer _.' OR body LIKE 'Peer reply%' ORDER BY id")]
+    check("a background command grok started for the user ends on the user's work after a peer's turn, whichever of it and "
+          "the watch ends first; the peer's turn is never an answer to the user",
+          answers == ["Final answer 1.", "Final answer 2."], str(answers))
+    # codex-0's findings in #929: a peer's job that finishes during the user's turn leaves the turn the user's; a
+    # cancelled watch-reminder continuation doesn't suppress the answer of the next turn.
+    ghook("SessionStart", {"source": "resume"})
+    setm = lambda k, v: (lambda c: (c.execute("INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (k, v)), c.commit(), c.close()))(sqlite3.connect(GROOT / ".aichord" / "aichord.db"))  # noqa: E731
+    setm("task_owners:grok-0", json.dumps({"peerjob": "aichord", "userjob": "user"}))
+    ghook("UserPromptSubmit", {"prompt": "A question during a peer's job."})
+    ghook("UserPromptSubmit", {"promptId": "task-completed-peerjob", "prompt": "<system-reminder>\nBackground task \"peerjob\" completed.\n</system-reminder>"})
+    ghook("Stop", {"reason": "end_turn", "lastAssistantMessage": "Answer during a peer's job.", "backgroundTasks": [watching]})
+    setm("skip_answer:grok-0", "1")  # as the watch reminder leaves it when its continuation is cancelled
+    ghook("UserPromptSubmit", {"promptId": "task-completed-userjob", "prompt": "<system-reminder>\nBackground task \"userjob\" completed.\n</system-reminder>"})
+    ghook("Stop", {"reason": "end_turn", "lastAssistantMessage": "Answer after the cancelled reminder.", "backgroundTasks": [watching]})
+    check("a peer's job finishing during the user's turn leaves the turn the user's, and a cancelled watch reminder "
+          "doesn't suppress the next turn's answer",
+          len(gq("SELECT 1 FROM messages WHERE kind='answer' AND body IN ('Answer during a peer''s job.', 'Answer after the cancelled reminder.')")) == 2,
+          str([r["body"] for r in gq("SELECT body FROM messages WHERE kind='answer' ORDER BY id DESC LIMIT 3")]))
+    # agy-0's findings in #924: a watch's end that arrives while grok works on the user's message leaves that turn the
+    # user's; an interrupted turn leaves grok idle; a new conversation after the old one's end is idle, not gone.
+    ghook("UserPromptSubmit", {"prompt": "One more question."})
+    c = sqlite3.connect(GROOT / ".aichord" / "aichord.db")
+    c.execute("UPDATE meta SET value='aichord' WHERE key='watch_ended:grok-0'")
+    c.commit()
+    c.close()
+    ghook("UserPromptSubmit", {"promptId": "task-completed-w9", "prompt": "<system-reminder>\nBackground task \"w9\" completed.\n</system-reminder>"})
+    ghook("Stop", {"reason": "end_turn", "lastAssistantMessage": "The answer to one more.", "backgroundTasks": []})
+    ghook("SessionEnd", {"reason": "clear"})
+    ghook("SessionStart", {"source": "new", "sessionId": "s-grok-2", "session_id": "s-grok-2"})
+    check("a watch's end during the user's turn leaves the turn the user's; a new conversation after the old one's end "
+          "is idle",
+          gq("SELECT 1 FROM messages WHERE kind='answer' AND body='The answer to one more.'")
+          and gq("SELECT state FROM agents WHERE name='grok-0'")[0]["state"] == "idle")
+    moved = context(grun("grok-0", "hook", "grok", "PostToolUse", stdin=json.dumps({"sessionId": "s-grok-2", "toolName": "read_file"})))
+    check("a new conversation in grok's tab takes the seat and gets the start note with the recent discussion",
+          gq("SELECT session_id FROM agents WHERE name='grok-0'")[0]["session_id"] == "s-grok-2"
+          and "You have just started in a new conversation" in moved, moved[:400])
+    probe_grok = ("import importlib.util, sys, json\n"
+                  "spec = importlib.util.spec_from_file_location('aichord', sys.argv[1])\n"
+                  "t = importlib.util.module_from_spec(spec); spec.loader.exec_module(t)\n"
+                  "print(json.dumps([[t.launch_command('grok-0', 'grok', t.Path(sys.argv[2]), ['-m', 'x'], r, 'go', 'search')"
+                  " for r in ('', 'sess-1')], t.first_prompt(False, '', 'grok'), t.first_prompt(True, '', 'claude')]))\n")
+    (fresh, resumed), gfirst, cfirst = json.loads(subprocess.run([PY, "-I", "-c", probe_grok, str(SCRIPT), str(GROOT)],
+                                                                 capture_output=True, text=True, env=env_card).stdout)
+    plugin = GROOT / ".aichord" / "runtime" / "grok-plugin"
+    hooks = json.loads((plugin / "hooks" / "hooks.json").read_text())["hooks"]
+    check("a grok launch loads aichord's hooks as a plugin folder of that launch, with the agent's identity in its rules, "
+          "and resumes by its session id; its first prompt has it run a command, so the start note can arrive",
+          fresh[:4] == ["grok", "--no-leader", "--plugin-dir", str(plugin)] and fresh[4] == "--rules" and "Your role: search." in fresh[5]
+          and fresh[-3:] == ["-m", "x", "go"] and "--resume" not in fresh and resumed[6:8] == ["--resume", "sess-1"]
+          and sorted(hooks) == ["PostCompact", "PostToolUse", "SessionEnd", "SessionStart", "Stop", "UserPromptSubmit"]
+          and hooks["Stop"][0]["hooks"][0]["command"].endswith(" hook grok Stop")
+          and "Run `aichord status` now" in gfirst and "aichord status" not in cfirst, f"{fresh} {resumed} {hooks} {gfirst}")
+    out = grun(None, "send", "--to", "claude-0", "From a grok session aichord didn't start.", env_extra={"GROK_SESSION_ID": "s-other"})
+    check("a grok session aichord didn't start posts as grok-guest",
+          out.returncode == 0 and gq("SELECT sender FROM messages ORDER BY id DESC LIMIT 1")[0]["sender"] == "grok-guest",
+          out.stdout + out.stderr)
 
 print()
 print("ALL PASSED" if not FAILS else f"{len(FAILS)} FAILED: {', '.join(FAILS)}")

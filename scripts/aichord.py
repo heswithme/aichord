@@ -16,7 +16,7 @@ Whoever the user types to leads that turn. Agents talk to each other through
 this command; each tool's hooks record the user's messages and deliver mail
 between steps. When mail is stored, the command that stored it wakes each idle
 recipient once, by the one path its tool supports: Claude Code's message
-socket, `codex queue`, or the Antigravity agent's own `aichord watch`. There is
+socket, `codex queue`, or the agent's own `aichord watch` (Antigravity, Grok). There is
 no background helper: whichever aichord command runs next also retries a failed
 wake-up.
 
@@ -57,8 +57,11 @@ SKILL_DIR = SCRIPT.parent.parent
 OMP_EXTENSION = SCRIPT.parent / "aichord-omp.ts"  # omp's hooks are an extension file in the session, not commands
 
 TEAM = {"claude": "claude", "agy": "agy", "codex": "codex"}  # the default team: agent name -> tool
-TOOL_LABEL = {"claude": "Claude Code", "agy": "Antigravity", "codex": "Codex", "omp": "omp"}
-WRITER_TOOLS = ("claude", "codex", "agy", "omp")  # the agents that write code are those in the first of these on the team
+TOOL_LABEL = {"claude": "Claude Code", "agy": "Antigravity", "codex": "Codex", "omp": "omp", "grok": "Grok"}
+# No outside process can start a turn in these tools, so their agents wake themselves: each keeps `aichord watch`
+# running as a background command, whose end starts a turn (cmd_watch).
+WATCH_TOOLS = ("agy", "grok")
+WRITER_TOOLS = ("claude", "codex", "agy", "omp", "grok")  # the agents that write code are those in the first of these on the team
 RESERVED_NAMES = {"user", "all", "team", "others"}  # words aichord reads as recipients
 # Each agent's job comes with its tool, whatever model runs in it.
 ROLES = {
@@ -66,6 +69,7 @@ ROLES = {
     "claude": "writes all code, tests and HTML artifacts",
     "codex": "scientific and formal advisor: math, invariants, edge cases, adversarial review",
     "omp": "fast scouting, collecting and wide research, with many helpers in parallel",
+    "grok": "information search: live web and X (Twitter) search, current events and sources, with links",
 }
 WAIT_SECONDS = 90      # one `aichord wait` call; stays under Claude Code's 2-minute default shell limit
 INLINE_LIMIT = 3000    # bodies up to this many characters are shown in full in hook context (at 1,500, Antigravity
@@ -242,7 +246,7 @@ def own_rules() -> str:
 
 
 SESSION_ENV = {"claude": "CLAUDE_CODE_SESSION_ID", "codex": "CODEX_THREAD_ID", "agy": "ANTIGRAVITY_CONVERSATION_ID",
-               "omp": "PI_SESSION_ID"}
+               "omp": "PI_SESSION_ID", "grok": "GROK_SESSION_ID"}
 
 
 def confirm_session(conn) -> None:
@@ -299,9 +303,12 @@ def meta_set(conn, key: str, value: str) -> None:
 MARK = "[aichord]"
 
 
-def first_prompt(resumed: bool = False, versions_changed: str = "") -> str:
-    """The prompt each tool starts with. After a tool update, the first agent also checks every wake-up path live."""
+def first_prompt(resumed: bool = False, versions_changed: str = "", tool: str = "") -> str:
+    """The prompt each tool starts with. After a tool update, the first agent also checks every wake-up path live.
+    Grok takes a hook's text only with a tool's result, so its agent runs a command first and the note comes with it."""
     start = "Your tool was restarted and this conversation resumed." if resumed else "Your session has started."
+    if tool == "grok":
+        start += " Run `aichord status` now: the session-start note arrives with its result."
     if not versions_changed:
         return f"{MARK} {start} Follow the session-start note; if nothing needs you, reply in one line."
     return (f"{MARK} {start} Follow the session-start note. Tool versions changed at this start ({versions_changed}): "
@@ -345,7 +352,7 @@ def not_from_user(text: str, tool: str = "", data: dict | None = None) -> bool:
 # session aichord didn't launch. Such a session once ran `aichord ask`, and its question went out as the user's.
 # They detect, they don't prove: a plain shell sets none of them.
 TOOL_SESSION_VARS = {"CLAUDECODE": "claude", "CLAUDE_CODE_SESSION_ID": "claude", "CODEX_THREAD_ID": "codex",
-                     "ANTIGRAVITY_CONVERSATION_ID": "agy", "PI_SESSION_ID": "omp"}
+                     "ANTIGRAVITY_CONVERSATION_ID": "agy", "PI_SESSION_ID": "omp", "GROK_SESSION_ID": "grok"}
 # What such a session may do, as a guest named after its tool: post messages. Refused outright, it left the user to
 # copy its work across by hand.
 GUEST_COMMANDS = ("ask", "code", "review", "send", "reply")
@@ -604,7 +611,7 @@ def read_body(args, names_of=None) -> str:
 COMMON_TERMS = set("""
 OK API APIs CLI JSON SQL SQLite HTTP HTTPS URL URLs PR PRs CI UI UX HTML CSS JS TS ID IDs SHA EVM RPC TODO MCP
 SSH TCP UDP IO CPU GPU RAM OS USD EUR UTC PDF CSV YAML TOML MD ERC EIP AMM APY APR LP ETH BTC USDC USDT NFT
-DAO README AWS LLM AI ML GB MB KB TB ms CEST CET PST EST NB FAQ VS CLAUDE AGY CODEX OMP AGENTS GEMINI SKILL STATE
+DAO README AWS LLM AI ML GB MB KB TB ms CEST CET PST EST NB FAQ VS CLAUDE AGY CODEX OMP GROK AGENTS GEMINI SKILL STATE
 MODEL VERDICT CONFIDENCE ANSWER WHY EVIDENCE CRUX CHECKED NOT PASS BLOCK NITS WITH NONE ASK NOTE FINDINGS EOF
 x86 arm64 utf8 sha256 v1 v2 v3 H1 H2 3D 2D
 """.split())
@@ -834,7 +841,16 @@ def digest(conn, agent: str, limit: int = CONTEXT_LIMIT) -> str:
     items = claim_unseen(conn, agent)
     if not items:
         return ""
-    return DIGEST_HEAD + render(conn, agent, items, limit=limit - nbytes(DIGEST_HEAD))
+    # Progress can fill the batch before the latest result fits. Keep older answers
+    # unread for an explicit inbox request. Never collapse actionable mail.
+    latest = {(m["sender"], m["thread"]): m["id"] for m, action in items
+              if action == "context" and m["kind"] == "answer"}
+    visible = [(m, action) for m, action in items if action != "context" or m["kind"] != "answer"
+               or latest[m["sender"], m["thread"]] == m["id"]]
+    head = DIGEST_HEAD
+    if len(visible) < len(items):
+        head += f"{len(items) - len(visible)} earlier updates available in aichord inbox.\n\n"
+    return head + render(conn, agent, visible, limit=limit - nbytes(head))
 
 
 # --------------------------------------------------------------------------------------------
@@ -846,7 +862,7 @@ def digest(conn, agent: str, limit: int = CONTEXT_LIMIT) -> str:
 # Codex 0.169 at most 10,000 bytes; past that each gives the agent only a preview and a file path it isn't asked to
 # read (code.claude.com/docs/en/hooks.md; Codex's source). Antigravity took 18,336 characters whole. A
 # 17,621-character note once reached claude as a 2,000-character preview, and an idea of the user's was lost with it.
-HOOK_BUDGET = {"claude": 9000, "codex": 9000, "agy": 24000, "omp": 9000}
+HOOK_BUDGET = {"claude": 9000, "codex": 9000, "agy": 24000, "omp": 9000, "grok": 9000}  # Grok clips at 10,000 characters
 MAIL_ROOM = 1500  # kept for new mail when the start note is shown
 TRACK_MAX = 1000  # characters in one research track; details go in a note it links to (600 was the most common
                   # refusal: 28 cards of 604 to 1,374 characters in a week)
@@ -871,6 +887,9 @@ def helper_line(tool: str) -> str:
     if tool == "omp":
         return HELPER_DUTY + ("Your task tool's subagents run on the models of omp's own settings "
                               "(~/.omp/agent/config.yml); run several at once for independent parts.")
+    if tool == "grok":
+        return HELPER_DUTY + ("Your spawn_subagent helpers run on your own model unless Grok's settings name another; "
+                              "run several at once for independent searches.")
     return HELPER_DUTY + ("Call invoke_subagent with Model \"flash\" (the cheap tier) for scouting, summaries, collecting "
                           "and research, and Model \"inherit\" (your own model) for tougher work; this version accepts "
                           "only inherit, flash, pro and flash_lite. Helpers can run commands, so their task must say what "
@@ -1063,10 +1082,11 @@ def seat_card(conn, agent: str, budget: int | None = None, why: str = "") -> str
     rules = own_rules()
     if rules:
         lines.append(rules)
-    if tool == "agy":
-        lines.append("Wake-up: start `aichord watch` now as a background command. It ends, and wakes you, when new mail "
-                     "arrives; the mail comes with your next step (run `aichord inbox` only for one shortened), then "
-                     "start the watch again.")
+    if tool in WATCH_TOOLS:
+        how = " (run_terminal_command with block_until_ms 0)" if tool == "grok" else ""
+        lines.append(f"Wake-up: start `aichord watch` now as a background command{how}. It ends, and wakes you, when "
+                     "new mail arrives; the mail comes with your next step (run `aichord inbox` only for one "
+                     "shortened), then start the watch again.")
     work = [f"  - #{m['id']} from {m['sender']} waits for your reply: {clip(m['subject'] or m['body'], 100)}"
             for m in conn.execute("SELECT m.* FROM deliveries d JOIN messages m ON m.id = d.message WHERE d.recipient = ? "
                                   "AND d.action = 'reply' AND d.replied IS NULL ORDER BY m.id", (agent,))]
@@ -1114,7 +1134,19 @@ def cmd_ask(args, kind: str = "ask") -> None:
     body = read_body(args, names_of=conn)
     ref = getattr(args, "ref", "") or ""
     if kind == "review":
-        snap = review_snapshot(conn, getattr(args, "base", None), getattr(args, "include", None))
+        if args.head is not None:
+            if not args.base or args.include:
+                sys.exit("aichord review: --head requires --base and cannot be combined with --include.")
+            base, head = review_commit(args.base, Path.cwd()), review_commit(args.head, Path.cwd())
+            snap = review_text(base, head, args.base, f"Review commit {head[:12]}")
+        else:
+            here = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+            if here.returncode:
+                sys.exit("aichord review: run from a Git checkout. For files outside Git, use aichord ask.")
+            if Path(here.stdout.strip()).resolve() != project_root().resolve():
+                sys.exit("aichord review: outside the project checkout. Use --base and --head with commit IDs "
+                         "or run the snapshot from the project checkout.")
+            snap = review_snapshot(conn, args.base, args.include)
         ref = snap["ref"]
         body = snap["text"] + "\n\nSummary from " + sender + ":\n" + body
     plain_language_warning(body)
@@ -1129,7 +1161,7 @@ def cmd_ask(args, kind: str = "ask") -> None:
               "choose: fix it, accept the risk, or stop here.")
     # A review or a coding task takes minutes: its 90-second wait ran out in 58 of 79 reviews and 28 of 48 tasks.
     wait = 0 if args.no_wait else args.wait if args.wait is not None else 0 if kind in ("code", "review") else WAIT_SECONDS
-    asleep = [n for n in to if (a := agent_row(conn, n)) is not None and a["state"] == "idle" and a["tool"] != "agy"]
+    asleep = [n for n in to if (a := agent_row(conn, n)) is not None and a["state"] == "idle" and a["tool"] not in WATCH_TOOLS]
     if row is None and sender != "user":  # a guest: no seat, no inbox, and no hook to wake anyone later
         print(f"Replies will be in thread #{mid}: aichord thread {mid} shows them." + guest_sandbox_note(conn, to))
         return
@@ -1153,7 +1185,7 @@ def guest_sandbox_note(conn, to: list[str]) -> str:
     otherwise."""
     if not in_sandbox() or agent_row(conn, me()) is not None or me() == "user":
         return ""
-    asleep = [n for n in to if (a := agent_row(conn, n)) is not None and a["state"] == "idle" and a["tool"] != "agy"]
+    asleep = [n for n in to if (a := agent_row(conn, n)) is not None and a["state"] == "idle" and a["tool"] not in WATCH_TOOLS]
     return (f"\nFrom inside Codex's sandbox {names_line(asleep)} can't be woken, and this session has no aichord hook to "
             "do it later: the message waits for their next step. To wake them now, run aichord status from a normal "
             "shell in this project.") if asleep else ""
@@ -1225,6 +1257,8 @@ def presence(conn, name: str, quiet: bool = False, owes: bool = False) -> str:
     if a["state"] == "gone":
         return f"{name}: {a['detail'] or 'its tool has exited'}; the message waits for its next start"
     text = f"{name}: {a['state']}{', ' + a['detail'] if a['detail'] else ''} (updated {ago(a['updated'])})"
+    if a["state"] == "idle" and helpers_running(conn, name):
+        text += "; background work pending"
     if woken_stalled(conn, a):
         text += f"; stalled: typing anything in {name}'s tab starts its turn"
     text += f"; wake-up path: {wake_path(a, conn)}" if a["state"] == "idle" and not quiet else ""
@@ -1793,7 +1827,17 @@ SNAPSHOT_EXCLUDE = (".aichord/", "__pycache__/", ".pytest_cache/", "node_modules
 
 def snapshot_excluded(path: str) -> bool:
     """Untracked files never worth reviewing: aichord's own files, caches, bytecode."""
-    return path.endswith(".pyc") or any(path.startswith(x) or f"/{x}" in f"/{path}" for x in SNAPSHOT_EXCLUDE)
+    return (path.endswith(".pyc") or Path(path).name == ".env" or Path(path).name.startswith(".env.")
+            or any(path.startswith(x) or f"/{x}" in f"/{path}" for x in SNAPSHOT_EXCLUDE))
+
+
+def review_commit(ref: str, cwd: Path | None = None) -> str:
+    # Resolve HEAD in the caller's worktree, then compare the objects in the project repository.
+    result = subprocess.run(["git", "rev-parse", "--verify", "--quiet", "--end-of-options", f"{ref}^{{commit}}"],
+                            cwd=cwd or project_root(), capture_output=True, text=True)
+    if result.returncode:
+        sys.exit(f"aichord review: {ref!r} isn't a commit in this repository, so nothing was sent.")
+    return result.stdout.strip()
 
 
 def review_snapshot(conn, base: str | None, include: list[str] | None) -> dict:
@@ -1805,14 +1849,7 @@ def review_snapshot(conn, base: str | None, include: list[str] | None) -> dict:
         head = git("rev-parse", "HEAD")
     except RuntimeError:
         sys.exit("aichord review: this project has no commits yet; make a first commit so there is a base to compare with.")
-    given_base = ""
-    if base:
-        try:
-            given_base = git("rev-parse", "--verify", "--quiet", f"{base}^{{commit}}")
-        except RuntimeError:
-            given_base = ""
-        if not given_base:
-            sys.exit(f"aichord review: {base!r} isn't a commit in this repository, so nothing was sent.")
+    given_base = review_commit(base) if base else ""
     gitdir = Path(git("rev-parse", "--absolute-git-dir"))
     tmp_index = gitdir / f"aichord-index-{os.getpid()}"
     env = {**os.environ, "GIT_INDEX_FILE": str(tmp_index),
@@ -1839,7 +1876,7 @@ def review_snapshot(conn, base: str | None, include: list[str] | None) -> dict:
             keep.append(p)
             total += size
         for i in range(0, len(keep), 200):
-            git("add", "--", *keep[i:i + 200], env=env)
+            git("--literal-pathspecs", "add", "--", *keep[i:i + 200], env=env)
         tree = git("write-tree", env=env)
         commit = git("commit-tree", tree, "-p", head, "--no-gpg-sign", "-m", "aichord review snapshot", env=env)
     except RuntimeError as e:
@@ -1873,19 +1910,27 @@ def review_snapshot(conn, base: str | None, include: list[str] | None) -> dict:
         base_commit, base_desc = prev, f"the previous review snapshot (refs/aichord/review-{prev_n})"
     else:
         base_commit, base_desc = head, "HEAD (the last commit)"
-    stat = git("diff", "--stat", base_commit, commit, check=False) or "(no changes compared with the base)"
+    result = review_text(base_commit, commit, base_desc, f"Review snapshot {commit[:12]} (kept as {ref})")
+    if skipped:
+        result["text"] += "\nNot included (too large or too many untracked files): " + ", ".join(skipped[:20])
+    return result
+
+
+def review_text(base_commit: str, commit: str, base_desc: str, title: str) -> dict:
+    try:
+        stat = git("diff", "--stat=80,50,20", base_commit, commit, "--") or "(no changes compared with the base)"
+    except RuntimeError as e:
+        sys.exit(f"aichord review: cannot compare commits in this project: {e}")
     s, b = commit[:12], base_commit[:12]
     text = textwrap.dedent(f"""\
-        Review snapshot {s} (kept as {ref}). Base: {base_desc}, {b}.
+        {title}. Base: {base_desc}, {b}.
         These commands show exactly what is under review, even if files change meanwhile:
           git diff {b} {s} --stat
           git diff {b} {s}
           git show {s}:<path>
-        To run tests on the exact snapshot (outside a sandbox): git worktree add --detach .aichord/review-{n} {s}
+        To run tests on this commit (outside a sandbox): git worktree add --detach .aichord/review-{s} {s}
         Changed files:
         {textwrap.indent(stat, '  ')}""")
-    if skipped:
-        text += "\nNot included (too large or too many untracked files): " + ", ".join(skipped[:20])
     return {"ref": commit, "text": text}
 
 
@@ -1912,6 +1957,8 @@ def cmd_status(args) -> None:
         for r in rows:
             tool = TOOL_LABEL.get(r["tool"], r["tool"])
             detail = f" — {r['detail']}" if r["detail"] else ""
+            if r["state"] == "idle" and helpers_running(conn, r["name"]):
+                detail += " (background work pending)"
             path = f" · wake-up path: {wake_path(r, conn)}" if r["state"] == "idle" else ""
             if woken_stalled(conn, r):
                 path = f" · stalled: typing anything in {r['name']}'s tab starts its turn"
@@ -1975,6 +2022,10 @@ HOOK_EVENTS = {
     # omp runs aichord's extension (aichord-omp.ts) in its session, which calls the hook with omp's event names.
     "omp": {"session_start": "start", "before_agent_start": "prompt", "tool_result": "tool", "session_stop": "stop",
             "session_compact": "compacted", "session_shutdown": "end"},
+    # Grok 1.0.122, from live checks: it reads Claude Code's hook format, but drops what SessionStart and
+    # UserPromptSubmit print, so the start note and mail reach its agent after a tool call and at the end of a turn.
+    "grok": {"SessionStart": "start", "UserPromptSubmit": "prompt", "PostToolUse": "tool", "Stop": "stop",
+             "PostCompact": "compacted", "SessionEnd": "end"},
 }
 
 
@@ -2049,6 +2100,8 @@ def replaces_seat(conn, tool: str, agent: str, data: dict, sid: str) -> bool:
     /resume, so a late start of it can't take the seat back. Other tools: a /clear or /resume. Antigravity stays out
     of the transcript check: its SessionStart has no source, and its helpers fire it without an agent id."""
     source = data.get("source", "")
+    if tool == "grok":  # its helpers fire no SessionStart, and a new conversation starts with the source "new"
+        return True
     if tool != "codex":
         return source in ("clear", "resume")
     left = json.loads(meta_get(conn, f"left_sessions:{agent}") or "[]")
@@ -2131,7 +2184,7 @@ def handle_hook(tool: str, ev: str, agent: str, data: dict) -> int:
 
     # Only the agent's main session counts. Subagents and the tools' internal helper sessions (Codex runs memory
     # consolidation and auto-review as separate threads that inherit this environment) fire the same hooks.
-    helper = any(data.get(k) for k in ("agent_id", "agent_type", "agentId", "agentType"))
+    helper = any(data.get(k) for k in ("agent_id", "agent_type", "agentId", "agentType", "subagentType"))
     if tool == "codex" and "transcript_path" in data and not data.get("transcript_path"):
         helper = True  # Codex's internal threads have no transcript file
     source = data.get("source", "")
@@ -2158,6 +2211,8 @@ def handle_hook(tool: str, ev: str, agent: str, data: dict) -> int:
         if row is None or older_launch(row):
             return emit(tool, "noop", "")
         main, moved, switch = decide_seat(row)
+    if tool == "grok" and ev == "stop" and data.get("reason", "end_turn") != "end_turn":
+        return emit(tool, "noop", "")  # Grok fires one more Stop as the session ends, after its SessionEnd
     if helper or (moved and not switch):
         if tool == "codex" and ev == "tool" and data.get("agent_id"):
             return codex_helper(conn, tool, agent, row, ev, sid, data)
@@ -2180,9 +2235,10 @@ def handle_hook(tool: str, ev: str, agent: str, data: dict) -> int:
         # hook; omp's aichord extension opens a socket of its own that speaks the same protocol, and names it
         sock, token = ((os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET", ""), os.environ.get("CLAUDE_CODE_MESSAGING_TOKEN", ""))
                        if tool == "claude" else (str(data.get("socket") or ""), str(data.get("socket_token") or "")))
-        if sock and meta_get(conn, f"socket:{agent}") != sock:
+        if sock and (meta_get(conn, f"socket:{agent}"), meta_get(conn, f"socket_token:{agent}")) != (sock, token):
             meta_set(conn, f"socket:{agent}", sock)
             meta_set(conn, f"socket_token:{agent}", token)
+            meta_set(conn, f"wake_error:{agent}", "")
     if tool == "claude":
         # and the settings folder this session reads, for the check that a wake-up would be delivered
         config = os.environ.get("CLAUDE_CONFIG_DIR") or str(Path.home() / ".claude")
@@ -2222,6 +2278,14 @@ def handle_hook(tool: str, ev: str, agent: str, data: dict) -> int:
         if tool in ("claude", "omp") and source in ("startup", "", "resume", "clear"):
             set_state(conn, agent, "idle", detail="")
         tend(conn, skip=agent)  # this agent's own mail comes with the note below
+        if tool == "grok":  # Grok drops what this hook prints: the note comes with its first tool result instead
+            meta_set(conn, f"seated:{agent}", "")
+            set_state(conn, agent, "idle", detail="")  # also after the SessionEnd of the conversation it left
+            for key in ("prompt_mids", "watch_ended", *(["reminded"] if moved else [])):
+                meta_set(conn, f"{key}:{agent}", "")
+            if moved and source == "new":  # /new or /clear while it runs: it needs the recent discussion too
+                meta_set(conn, f"reground:{agent}", "launched")
+            return emit(tool, "noop", "")
         return emit(tool, "start", context())
 
     if ev == "compacted":
@@ -2234,6 +2298,10 @@ def handle_hook(tool: str, ev: str, agent: str, data: dict) -> int:
 
     if ev == "prompt":
         mid = record_prompt(conn, agent, prompt_of(tool, data), tool, data)
+        if tool == "grok":  # dropped here too: the message's number waits for the next tool result
+            if mid:
+                meta_set(conn, f"prompt_mids:{agent}", json.dumps(meta_ids(conn, f"prompt_mids:{agent}") + [mid]))
+            return emit(tool, "noop", "")
         return emit(tool, "prompt", context([mid]))
 
     if ev == "tool":
@@ -2245,7 +2313,12 @@ def handle_hook(tool: str, ev: str, agent: str, data: dict) -> int:
             owners = json.loads(meta_get(conn, f"task_owners:{agent}") or "{}")
             owners[str(data["tool_use_id"])] = row["turn_from"]
             meta_set(conn, f"task_owners:{agent}", json.dumps(dict(list(owners.items())[-50:])))
-        text = context(seat=bool(meta_get(conn, f"reground:{agent}")))
+        if tool == "grok":  # where Grok's agent gets its start note and the number of the user's message
+            mids = meta_ids(conn, f"prompt_mids:{agent}")
+            meta_set(conn, f"prompt_mids:{agent}", "")
+            text = context(mids)
+        else:
+            text = context(seat=bool(meta_get(conn, f"reground:{agent}")))
         wake_idle(conn, skip=agent)  # what this agent's sandboxed command just stored and couldn't wake anyone for
         return emit(tool, "tool", text)
 
@@ -2286,6 +2359,15 @@ def stop_hook(conn, tool: str, agent: str, row, data: dict) -> int:
     4. agy is reminded once to start its watch if none runs."""
     if tool in ("claude", "omp") and meta_get(conn, f"wake_pending:{agent}"):
         end_lost_wake(conn, agent)
+    if tool == "grok":  # a turn without a tool call never showed its message's number: it doesn't go to a later turn
+        meta_set(conn, f"prompt_mids:{agent}", "")
+        # Whose work each background task still running was started for, kept from the first Stop that lists it, so
+        # the turn its finish starts goes on with that work even after a peer's turn (record_prompt)
+        owners = json.loads(meta_get(conn, f"task_owners:{agent}") or "{}")
+        tasks = [t for t in data.get("backgroundTasks") or [] if isinstance(t, dict) and t.get("id")]
+        for t in tasks:
+            owners.setdefault(str(t["id"]), GROK_WATCH if "aichord watch" in str(t.get("command", "")) else row["turn_from"])
+        meta_set(conn, f"task_owners:{agent}", json.dumps(dict(list(owners.items())[-50:])))
     answer = last_answer_of(tool, data)
     if tool == "agy" and row["turn_from"] == "user":
         answer = agy_last_answer(data.get("transcriptPath", ""))
@@ -2301,7 +2383,8 @@ def stop_hook(conn, tool: str, agent: str, row, data: dict) -> int:
         # may take no step, so its assignment is invisible here. The worst case is an extra line in the user's thread,
         # never a lost answer.
         meta_set(conn, f"helpers_owner:{agent}", "user")
-    set_state(conn, agent, "idle", detail="")
+    detail = "background work pending" if background_work(tool, data) else ""
+    set_state(conn, agent, "idle", detail=detail)
     items = claim_unseen(conn, agent, actions=ACTIONS_THAT_WAKE)
     if items:
         # A peer's question shown now makes the rest of the turn the peer's; replies go on with the work their
@@ -2321,14 +2404,29 @@ def stop_hook(conn, tool: str, agent: str, row, data: dict) -> int:
     if owed:
         set_state(conn, agent, "busy", detail="answering a question it read")
         return emit(tool, "stop", owed)
-    if tool == "agy" and not lock_held(checker_lock(agent)) and not meta_get(conn, f"reminded:{agent}"):
+    if tool in WATCH_TOOLS and not lock_held(checker_lock(agent)) and not meta_get(conn, f"reminded:{agent}"):
         # Left idle, so status and receipts say it can't be woken until its watch runs: marked busy, a new agy that
         # never started its watch was waited on for 10 hours 43 minutes, until the user typed "hey".
         meta_set(conn, f"reminded:{agent}", "1")
+        if tool == "grok":  # what it says after starting the watch isn't another answer to the user
+            meta_set(conn, f"skip_answer:{agent}", "1")
         set_state(conn, agent, "idle", detail="asked to start aichord watch")
         return emit(tool, "stop", WATCH_AGAIN)
     tend(conn, skip=agent, retry_now=True)  # a wake-up that just failed in a sandboxed command is tried at once
     return emit(tool, "noop", "")
+
+
+GROK_WATCH = "aichord watch"  # in task_owners: the task is the agent's own watch, whose work its mail decides
+
+
+def background_work(tool: str, data: dict) -> bool:
+    """Whether the Stop hook's data says background commands or helpers of the agent still run. Grok's own
+    `aichord watch` doesn't count: it runs whenever the agent is idle."""
+    if tool == "grok":
+        tasks = data.get("backgroundTasks")
+        return any("aichord watch" not in str(t.get("command", "")) for t in tasks if isinstance(t, dict)) \
+            if isinstance(tasks, list) else False
+    return tool == "claude" and bool(data.get("background_tasks"))
 
 
 def record_answer(conn, agent: str, answer: str) -> None:
@@ -2364,7 +2462,7 @@ def unanswered(conn, agent: str, row, tool: str, data: dict) -> str:
     agent once finished its research and stopped without replying). A question counts once it was shown in full in
     this launch (read), not merely announced; none while the agent's own helpers or background commands still run,
     because then it hasn't finished."""
-    if tool == "claude" and data.get("background_tasks"):
+    if background_work(tool, data):
         return ""
     if tool in ("agy", "codex") and helpers_running(conn, agent):
         return ""
@@ -2393,14 +2491,31 @@ def record_prompt(conn, agent: str, text: str, tool: str = "", data: dict | None
         # it was started for (recorded at its start), and so does the wake-up after Codex helpers finish; anything
         # else with the work the agent was on (a mail wake-up has already set that, from what it carries).
         owners = json.loads(meta_get(conn, f"task_owners:{agent}") or "{}")
-        owner = owners.pop(task_call(text), "") if owners else ""
-        if owner:
+        call = task_call(text)
+        woke = tool == "grok" and (agent_row(conn, agent) or {"state": ""})["state"] == "idle"  # this prompt starts a turn
+        if tool == "grok":  # Grok names the finished task in the prompt's id: task-completed-ID, subagent-completed-ID
+            call = re.sub(r"^[a-z]+-completed-", "", str((data or {}).get("promptId") or ""))
+        known = call in owners
+        owner = owners.pop(call, "") if owners else ""
+        if known:
             meta_set(conn, f"task_owners:{agent}", json.dumps(owners))
         helpers = text.lstrip().startswith(HELPERS_DONE)
         accepted = wake_started(conn, agent, text) if WAKE_TEXT in text or helpers else False
         if accepted and helpers:  # the work the agent paused for its helpers, the user's first
             owner = meta_get(conn, f"helpers_owner:{agent}") or owner
             for key in ("helpers_owner", "helpers_pending"):
+                meta_set(conn, f"{key}:{agent}", "")
+        if tool == "grok" and (owner == GROK_WATCH or not known) and meta_get(conn, f"watch_ended:{agent}"):
+            # Grok reports its finished `aichord watch` as a prompt: the turn goes on with the work the mail is for,
+            # recorded by the watch when it ended (cmd_watch). A task whose start no Stop saw counts as the watch.
+            ended = meta_get(conn, f"watch_ended:{agent}")
+            meta_set(conn, f"watch_ended:{agent}", "")
+            owner = "" if ended == "own" else ended
+        if tool == "grok":
+            # Only a turn this prompt starts changes whose work it is: a finish that arrives while the agent works
+            # leaves that turn as it is. A new turn also leaves behind what a cancelled one left set.
+            owner = owner if woke and owner != GROK_WATCH else ""
+            for key in ("skip_answer", "prompt_mids") if woke else ():
                 meta_set(conn, f"{key}:{agent}", "")
         set_state(conn, agent, "busy", detail="handling aichord messages", **({"turn_from": owner} if owner else {}))
         return None
@@ -2628,15 +2743,20 @@ def wake(conn, a, retry_now: bool = False) -> None:
       over in between; while a restart holds it, nothing is sent.
     - A failed wake-up puts back what this attempt still holds and is tried again after WAKE_RETRY by the next
       aichord command.
-    agy wakes itself: its `aichord watch` ends once mail is stored."""
+    An agent in Antigravity or Grok wakes itself: its `aichord watch` ends once mail is stored."""
     name, tool = a["name"], a["tool"]
     if tool not in ("claude", "codex", "omp") or (tool == "codex" and not a["session_id"]) or in_sandbox():
-        return
+        return  # the agents in WATCH_TOOLS wake themselves
     if (tool == "claude" and claude_unwakeable(conn, name)) or (tool == "omp" and not meta_get(conn, f"socket:{name}")):
         return
     last = float(meta_get(conn, f"last_wake:{name}") or 0)
-    if meta_get(conn, f"wake_error:{name}") and not retry_now and now() - last < WAKE_RETRY:
-        return
+    if meta_get(conn, f"wake_error:{name}"):
+        # Don't reserve and return the same mail on every command while the socket
+        # is gone. A replacement at the same path can recover without another hook.
+        if tool in ("claude", "omp") and not Path(meta_get(conn, f"socket:{name}")).exists():
+            return
+        if not retry_now and now() - last < WAKE_RETRY:
+            return
     hold = take_lock(agent_lock(name), shared=True)
     if hold is None:
         return
@@ -2900,6 +3020,19 @@ def codex_hook_flags() -> list[str]:
     return flags
 
 
+def grok_plugin(root: Path) -> Path:
+    """A plugin folder holding only aichord's hooks, which `grok --plugin-dir` loads for one launch: nothing is
+    installed in Grok's own settings, and Grok trusts a plugin folder named on its command line."""
+    t = aichord_cmd()
+    hooks = {"hooks": {ev: [{"hooks": [{"type": "command", "command": f"{t} hook grok {ev}", "timeout": 30}]}] for ev in HOOK_EVENTS["grok"]}}
+    path = state_dir(root) / "runtime" / "grok-plugin" / "hooks" / "hooks.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    part = path.with_name(f".hooks-{os.getpid()}.json")
+    part.write_text(json.dumps(hooks, indent=2))
+    os.replace(part, path)
+    return path.parent.parent
+
+
 def launch_command(name: str, tool: str, root: Path, extra: list[str], resume: str = "",
                    prompt: str = FIRST_PROMPT, role: str | None = None) -> list[str]:
     """Each tool starts with a first prompt of aichord's own. The first turn gives every tool what its wake-up path
@@ -2916,6 +3049,10 @@ def launch_command(name: str, tool: str, root: Path, extra: list[str], resume: s
     if tool == "omp":  # the skill comes with the launch, so nothing of aichord's is installed in omp's settings
         return ["omp", "-e", str(OMP_EXTENSION), "--skill", str(SKILL_DIR), "--append-system-prompt",
                 identity_prompt(name, tool, role), *(["--resume", resume] if resume else []), *extra, prompt]
+    if tool == "grok":  # --rules adds the identity to Grok's system prompt
+        # --no-leader: under Grok's shared background service the plugin folder would be ignored
+        return ["grok", "--no-leader", "--plugin-dir", str(grok_plugin(root)), "--rules", identity_prompt(name, tool, role),
+                *(["--resume", resume] if resume else []), *extra, prompt]
     return agy_launch_command(name, root, extra, resume, prompt)
 
 
@@ -2949,7 +3086,7 @@ def cmd_launch(args) -> None:
     name = args.name
     tool = args.tool or (agent_row(conn, name) or {"tool": ""})["tool"] or default_tool(name)
     if not tool:
-        sys.exit(f"aichord: which tool should {name} run in? Pass --tool claude|agy|codex|omp.")
+        sys.exit(f"aichord: which tool should {name} run in? Pass --tool claude|agy|codex|omp|grok.")
     if shutil.which(tool) is None:
         sys.exit(f"aichord: {tool} is not on PATH.")
     resume = getattr(args, "resume", "") or ""
@@ -2978,7 +3115,7 @@ def cmd_launch(args) -> None:
         for key in ("seated", "reminded", "turn_msg", "turn_answer", "skip_answer", "reply_reminded", "task_owners",
                     "agy_running", "helpers_owner", "helpers_pending", "agy_watches", "watch_ended",
                     "last_wake", "wake_error", "wake_stall", "socket", "socket_token", "claude_config", "wait_owner",
-                    "left_sessions"):
+                    "left_sessions", "prompt_mids"):
             meta_set(conn, f"{key}:{name}", "")
         meta_set(conn, f"reground:{name}", "" if resume else "launched")  # a resumed conversation keeps its context
         if not resume:  # and still owes the user the answers it owed
@@ -3002,7 +3139,7 @@ def cmd_launch(args) -> None:
     if model:  # its helpers' default model; one helper can still ask for another, and a variable already set wins
         env.setdefault("CLAUDE_CODE_SUBAGENT_MODEL", model)
     before_launch(tool)
-    prompt = first_prompt(bool(resume), getattr(args, "versions_changed", "") or "")
+    prompt = first_prompt(bool(resume), getattr(args, "versions_changed", "") or "", tool)
     cmd = launch_command(name, tool, root, list(args.extra), resume, prompt, role_of(conn, name, tool))
     os.chdir(root)
     os.execvpe(cmd[0], cmd, env)
@@ -3340,7 +3477,7 @@ def parse_team(spec) -> list[tuple[str, str]]:
         team.append((name, tool))
     if problems or not team:
         sys.exit("aichord up: nothing was started. " + ("; ".join(problems) + "." if problems else "The team is empty.")
-                 + " The tools are claude, agy, codex and omp; for example --team claude,claude,codex or --team lead:claude,math:codex.")
+                 + " The tools are claude, agy, codex, omp and grok; for example --team claude,claude,codex or --team lead:claude,math:codex.")
     return team
 
 
@@ -3485,7 +3622,7 @@ def cmd_spawn(args) -> None:
         tool = rows[name]["tool"] if name in rows else default_tool(name)
     if tool not in TOOL_LABEL:
         sys.exit(f"aichord spawn: which tool should {name} run in? Write aichord spawn {name}:TOOL (tools: claude, agy, "
-                 "codex, omp), or name a tool: aichord spawn codex.")
+                 "codex, omp, grok), or name a tool: aichord spawn codex.")
     if check_name(name):
         sys.exit(f"aichord spawn: {check_name(name)}")
     a = rows.get(name)
@@ -3745,14 +3882,14 @@ def lock_held(path: Path) -> bool:
 
 
 def checker_lock(agent: str) -> Path:
-    """Held by the agy agent's `aichord watch` while it runs."""
+    """Held by an agent's `aichord watch` while it runs."""
     return state_dir() / "runtime" / f"watch-{agent}.lock"
 
 
 def wake_path(a, conn=None) -> str:
     """How new mail can start a turn for this agent while it is idle, as things stand now."""
     name = a["name"]
-    if a["tool"] == "agy":
+    if a["tool"] in WATCH_TOOLS:
         return "aichord watch" if lock_held(checker_lock(name)) else "none (aichord watch is not running)"
     if a["tool"] == "codex":
         if not a["session_id"]:
@@ -3772,6 +3909,8 @@ def wake_path(a, conn=None) -> str:
             return f"{how} (a wake-up sent at {hhmm(wake_waiting(conn, name))} hasn't started its turn yet)"
         last, error = float(meta_get(conn, f"last_wake:{name}") or 0), meta_get(conn, f"wake_error:{name}")
         if last and error:
+            if a["tool"] in ("claude", "omp") and not Path(meta_get(conn, f"socket:{name}")).exists():
+                return "unavailable (the last wake-up failed; mail queued until the socket returns or the next hook)"
             return f"{how} (the last wake-up, at {hhmm(last)}, failed: {clip(error, 120)}; the next aichord command tries again)"
     return how
 
@@ -4114,7 +4253,7 @@ def cmd_install(args, remove: bool) -> None:
             AGY_HOOKS_FILE.parent.mkdir(parents=True, exist_ok=True)
             cfg["aichord"] = entry
             AGY_HOOKS_FILE.write_text(json.dumps(cfg, indent=2) + "\n")
-    say("Claude Code and Codex get their hooks per session from `aichord launch` (nothing global changes).")
+    say("Claude Code, Codex, omp and Grok get their hooks per session from `aichord launch` (nothing global changes).")
     say("Codex asks once, at the first `aichord launch` of the Codex agent, whether to trust the aichord hooks: choose 'Trust all'.")
 
 
@@ -4145,14 +4284,15 @@ Agents (and the user, from any shell):
   aichord code [--to NAME] [--wait SECONDS] [TEXT]         a coding task (default: the agent that writes code;
                                                          with several, name one). --to takes agent names, or a
                                                          tool's name for every agent in it (--to codex)
-  aichord review [--base REF] [--include PATH] [--to a,b] [--wait SECONDS] [TEXT]   review request with a working-tree
-                                                         snapshot (--include: only these untracked paths). Neither
-                                                         waits for the replies unless --wait says so
+  aichord review [--base REF] [--head REF | --include PATH] [--to a,b] [--wait SECONDS] [TEXT]
+                                                         compare --base and --head commits, or snapshot the working
+                                                         tree (--include: only these untracked paths)
   aichord rule [TEXT]                                      the user's standing rules for every project: add one, or
                                                          show them
   aichord status | tail                                    who is busy or idle; live log
   aichord glossary [add TERM MEANING]                      project terms
-  aichord watch                                            (agy) run in the background; ends, waking you, on new mail
+  aichord watch                                            (Antigravity, Grok) run in the background; ends, waking
+                                                         you, on new mail
 The user:
   aichord up [--team T] [--new-tab] [--no-tail] [--update|--no-update]   start the team: the first agent in this
                                                          tmux tab, the others in new tabs, plus a log tab. --team: tools,
@@ -4176,9 +4316,9 @@ The user:
                                                          the tool
   aichord stop NAME [--drop] [--force]                     stop an agent and close the tab aichord opened for it;
                                                          --drop takes it off the team; --force stops one that works
-  aichord launch NAME [--tool claude|agy|codex|omp] [--resume ID] [-- ARGS]   start one agent in the current pane
+  aichord launch NAME [--tool claude|agy|codex|omp|grok] [--resume ID] [-- ARGS]   start one agent in the current pane
   aichord say [--to a,b] TEXT                              post to the team as the user
-An AI agent's session that aichord didn't start posts as a guest (claude-guest, codex-guest, agy-guest): ask, send,
+An AI agent's session that aichord didn't start posts as a guest named after its tool (claude-guest, grok-guest): ask, send,
 reply, code and review, nothing else; it reads the replies with aichord thread N.
   aichord install [--dry-run] | uninstall                  set up the command, skill links and hooks
 Text can be given as arguments or on stdin (use a heredoc for multi-line text).
@@ -4221,6 +4361,7 @@ def main(argv: list[str] | None = None) -> int:
         sp.add_argument("--ref", default="")
         if name == "review":
             sp.add_argument("--base")
+            sp.add_argument("--head")
             sp.add_argument("--include", action="append")
     sp = text_cmd("send")
     sp.add_argument("--to")

@@ -1,6 +1,6 @@
 ---
 name: aichord
-description: Work with the other agents on the same project (agents in Claude Code, Antigravity and Codex, such as claude-0, agy-0 and codex-0) through the `aichord` command - ask, reply, wait, decide, request code or a review. Use it whenever the session started with a "[aichord] You are ..." note, a line starting with "[aichord]" arrives, or the user mentions aichord or the other agents.
+description: Work with the other agents on the same project (agents in Claude Code, Antigravity, Codex, omp and Grok, such as claude-0, agy-0 and codex-0) through the `aichord` command - ask, reply, wait, decide, request code or a review. Use it whenever the session started with a "[aichord] You are ..." note, a line starting with "[aichord]" arrives, or the user mentions aichord or the other agents.
 ---
 
 # aichord: working with the other agents
@@ -19,7 +19,7 @@ The default team:
 | claude-0 | Claude Code | Writes all code, tests and HTML artifacts |
 | codex-0 | Codex | Scientific and formal advisor: math, invariants, edge cases, adversarial review |
 
-An agent in omp (oh-my-pi), such as omp-0, joins only when the user asks for one: fast scouting, collecting and wide research, with many helpers in parallel.
+An agent in omp (oh-my-pi), such as omp-0, joins only when the user asks for one: fast scouting, collecting and wide research, with many helpers in parallel. So does an agent in Grok, such as grok-0: the team's information searcher, with live web and X (Twitter) search.
 
 - **A team can be any mix:** three agents in Claude Code, two in Codex and two in Antigravity, or one Codex alone. Your start note lists the actual team, with each agent's name, tool and role. Roles come with the tool.
 - **Names:** each agent is named after its tool and numbered from 0: claude-0, claude-1, agy-0, codex-0. A tool's name reaches every agent in it: `--to codex` asks all the agents in Codex. A team started before agents were numbered keeps names such as claude until its next fresh `aichord up`.
@@ -29,6 +29,7 @@ An agent in omp (oh-my-pi), such as omp-0, joins only when the user asks for one
 - **In Codex:** settle questions with the decisive check: a counterexample that reproduces, or a source proof.
 - **In Claude Code:** build, run the tests, and show the command that shows the change.
 - **In omp:** split research into independent parts and run them at once with your task tool; check what your helpers return before you pass it on.
+- **In Grok:** search the live web and X for what is being said and what is current; give each claim its source (a link, the author and the date), keep what a post claims apart from what you verified, and say when a search found nothing.
 
 ## When the user types to you, you lead that turn
 
@@ -92,7 +93,7 @@ The user wants the whole team on the work: research goes wide, and code has one 
 Each agent hands bounded jobs to its own helpers (subagents), without being asked, keeps the judgement itself, and picks each helper's model for its job:
 - **The models:** each agent's own turns run on the model the user picks in that tool; aichord doesn't set it. Helpers for scouting, summaries, collecting and research run on a small model; helpers for tougher work run on a strong one. Your start note names the default model your helpers run on.
 - **What goes to helpers:** collecting (prices, logs, data), searches, reading many files or logs, extracting data, computations and simulation runs, first drafts. Run them in parallel when the parts are independent; usually one to three per task. Use them both when you lead and when you answer another agent's research question. For example: an agent in Codex judges and sends helpers to collect; one in Antigravity reasons and sends a flash helper to collect the pricing pages.
-- **How:** Claude Code's helpers run on Sonnet by default, and Codex's on Codex's own default unless the user's settings name another; in Claude Code, ask for `model: "opus"` for tougher work. In Antigravity, call `invoke_subagent` with `Model: "flash"` for small jobs and `Model: "inherit"` for tougher ones; Antigravity accepts only the tiers `inherit`, `flash`, `pro` and `flash_lite`. Its helpers can run commands whatever their type, so the task itself must forbid edits and `aichord`. In omp, the task tool's helpers run on the models of omp's own settings.
+- **How:** Claude Code's helpers run on Sonnet by default, and Codex's on Codex's own default unless the user's settings name another; in Claude Code, ask for `model: "opus"` for tougher work. In Antigravity, call `invoke_subagent` with `Model: "flash"` for small jobs and `Model: "inherit"` for tougher ones; Antigravity accepts only the tiers `inherit`, `flash`, `pro` and `flash_lite`. Its helpers can run commands whatever their type, so the task itself must forbid edits and `aichord`. In omp, the task tool's helpers run on the models of omp's own settings. In Grok, `spawn_subagent` helpers run on your own model unless Grok's settings name another.
 - **Waiting for them:** you may end your turn while your helpers run; their results wake you. In Codex, aichord wakes you once the last one has finished. If what they found changes nothing in what you already said, end that turn with exactly `nothing new`; aichord doesn't record it as another answer.
 - **What stays with you:** judgement, your reply, and anything you pass on as fact. Check the decisive line, number or quote yourself before relaying a helper's claim; cheaper models invent specifics.
 - **Limits:** helpers never run `aichord` commands (they would post as you), and only the helpers of the agents that write code edit project files, under that agent's review. Tell them so in their task.
@@ -111,9 +112,10 @@ Each agent hands bounded jobs to its own helpers (subagents), without being aske
   - Anything the user will run is reviewed like code: scripts, deploy commands, transactions.
   - **A fix round changes only what the findings name.** New scope (a new mode, a test harness, a refactor) is a new change with its own first review; added to a fix round, it restarts the review on new code. Before you ask again, test the neighbouring cases of each fix yourself: in the longest review chains two thirds of the later "Must fix" findings were defects in the previous round's fix.
   - **Say which round it is** in the subject ("round 2: oracle settings"). **Round 3 is the user's call:** tell them which finding is still open and let them choose: fix it, accept the risk, or stop. aichord reminds you when the subject says round 3 or later.
-  - This snapshots the working tree, new files included, and gives reviewers exact `git diff` commands, so later edits can't change what is under review.
+  - For committed work use `aichord review --base BASE --head HEAD` from the intended checkout. Both names resolve there. This compares commits without indexing local changes or creating a snapshot. Keep the commits reachable until review ends.
+  - For uncommitted work run `aichord review` in the project checkout. It snapshots tracked changes and eligible new files, skipping untracked `.env` and `.env.*` files. Use `--include PATH` to narrow new files. Both modes give reviewers exact `git diff` commands.
   - In a project without git, `aichord review` can't snapshot yet. Copy the changed files to a frozen folder in `.aichord/notes/`, and send `aichord ask --subject "review: ..."` with its path. A question whose subject starts with "review" asks for the reply format below; use it also for a branch, a commit range or a note.
-  - Codex's sandbox blocks writes to `.git`, so an agent in Codex can't take the snapshot. Ask an agent in Claude Code or Antigravity, or the user.
+  - Codex can use `aichord review --base BASE --head HEAD` inside its sandbox. For uncommitted work, ask an agent in Claude Code or Antigravity to take the snapshot because the sandbox blocks writes to `.git`.
 - **The reviewers check the change against what the user asked for, each with its own emphasis.** Agents in Codex stress correctness and invariants. Agents in Antigravity stress running it and what surrounds it: deploy, config, CI, callers, external interfaces (contracts, remote services), files not in the diff, and whether the user asked for all of it. Anyone may raise any defect. Antigravity's real catches tend to come from running things and looking outside the diff.
 - **Reviewers review only the snapshot named in the request,** reading its files from the snapshot itself (`git show <snapshot>:<path>`), and reply with:
   ```
@@ -143,6 +145,12 @@ Each agent hands bounded jobs to its own helpers (subagents), without being aske
 
 ## Answering the others
 
+When you need a decision, use `aichord ask` and wait for an explicit reply. Silence gives no approval. Use `aichord send --wake` for urgent information and ordinary notes for progress.
+
+Idle agents may still have background work. Confirm handoff with the current writer before taking over. For external operators, check availability before staging when possible. Keep the authorized scope, operator acknowledgement and any blocker in the active track. Distinguish delivery from execution and preserve separate approval requirements.
+
+A batch of progress answers from the same peer on one user thread shows only the latest automatically. Earlier answers remain in `aichord inbox` and `aichord thread N`. Put long evidence in notes and include the conclusion and path in your reply.
+
 Messages for you arrive as context between your steps, or wake you with a line that starts with "[aichord]". One that needs an answer says "Reply with: aichord reply N". `aichord inbox` shows your unread messages in full, then every question you have read but not answered yet.
 
 ```
@@ -157,7 +165,7 @@ EOF
 - **One complete reply per question.** No notes saying you are checking, deriving or preparing the answer, and no preview of findings you will send anyway. Keep your work in progress in a note file; the reply links it.
 - **Send an early note only** for a verified finding that changes what the asker should do right now, or something the asker must supply, and send it with `aichord send --wake`: a note otherwise waits for the recipient's next step. Name the question (#N) and the step to pause or change. Your reply then says whether that finding still holds.
 - **Only `aichord reply N` answers a question** (or `aichord close N` for a whole thread). A closed thread takes no more replies: `aichord reply` refuses and shows why it was closed; send new information as a note. Ending your turn or sending a note doesn't. If you end a turn after reading a question you haven't answered, you are sent back once to reply or close it.
-- **If you are in Antigravity,** keep `aichord watch` running as a background command. When new mail arrives it ends with "New mail", which wakes you, and the mail comes with your next step; run `aichord inbox` only if a message there is shortened. Then start the watch again. It refuses to start twice, so restarting is always safe. If it isn't running when you stop, you are reminded once.
+- **If you are in Antigravity or Grok,** keep `aichord watch` running as a background command (in Grok: `run_terminal_command` with `block_until_ms` 0). When new mail arrives it ends with "New mail", which wakes you, and the mail comes with your next step; run `aichord inbox` only if a message there is shortened. Then start the watch again. It refuses to start twice, so restarting is always safe. If it isn't running when you stop, you are reminded once.
 - While answering someone else's question, don't start new `aichord ask` rounds. Answer what you can and say what's missing.
 - If an "[aichord]" line wakes you or starts your session and nothing needs you, reply in one line.
 
@@ -184,7 +192,7 @@ If you are in Codex, Codex's sandbox blocks the connection to tmux, so ask an ag
 The user may ask any agent to run another agent, to bring one back, or to stop one. Do it with these commands, never by typing into a tab:
 - **`aichord spawn codex`** starts one more agent in Codex, in a new tab of this team: the first agent in Codex that isn't running comes back in its own conversation, or, if all of them run, the next one starts (codex-1, codex-2, ...). The tab runs only that agent and is named after it; when its tool exits with status 0 (the user quitting it at its prompt) the tab closes; on any other status or a signal the tab stays, closed, with its last output. `aichord spawn NAME` or `aichord spawn NAME:TOOL` starts that agent. `--fresh` starts a new agent instead of bringing one back, or, with a NAME, that agent in a new conversation. Tool flags go after `--`, as with `aichord launch`.
 - The others are told it joined, and questions to everyone reach it at once. Tell the user its name and tab. The first agent of a tool in a project may stop at a "trust this folder?" prompt that only the user can answer: if `aichord status` still shows it starting after two minutes, tell the user.
-- **A session aichord didn't start** (Claude Code, Codex or Antigravity run by hand) posts as a guest named after its tool, such as `claude-guest`: it can ask, send, reply, and request code or a review, and reads replies in the thread (`aichord thread N`). Reply to it as to anyone; nothing wakes it.
+- **A session aichord didn't start** (Claude Code, Codex, Antigravity, omp or Grok run by hand) posts as a guest named after its tool, such as `claude-guest`: it can ask, send, reply, and request code or a review, and reads replies in the thread (`aichord thread N`). Reply to it as to anyone; nothing wakes it.
 - **`aichord stop NAME`** closes the tab aichord opened for it. An agent running in a tab aichord didn't open (the one `aichord up` started in) isn't closed: stop says so, and the user quits its tool there. The agent stays on the team, so `aichord restart` or `aichord spawn NAME` brings it back. `--drop` takes it off the team: questions to everyone and restarts leave it out, and the questions it still owed are closed for it. It refuses an agent at work unless you add `--force`, and an agent can't stop itself.
 - From inside Codex's sandbox neither works (tmux can't be reached): ask an agent in Claude Code or Antigravity, or the user.
 - A team of any mix starts from a shell with `aichord up --team claude,claude,codex,agy` (tools, repeated for more agents in one, or NAME:TOOL).
@@ -237,9 +245,9 @@ Every command answers `--help` with its own usage line.
 | `aichord track [NAME [--rev R] [--focus\|--park\|--done]]` | List the research tracks, show one, or write one (text as arguments or a heredoc) |
 | `aichord track --reviewed N` | The user's messages through #N are folded into the tracks |
 | `aichord recall <pattern> [--limit N]` | Search every decision and message, newest first |
-| `aichord code` / `aichord review [--base REF] [--include PATH]` | A coding task for the agent that writes code (with several, `--to` names one) / a review request with a snapshot (`--include` limits the untracked files it takes to these paths); neither waits unless `--wait` is given |
+| `aichord code` / `aichord review [--base REF] [--head REF] [--include PATH]` | A coding task for the agent that writes code (with several, `--to` names one) / a review of commits or a snapshot (`--include` limits the untracked files it takes to these paths); neither waits unless `--wait` is given |
 | `aichord rule [TEXT]` | Add one of the user's standing rules for every project, or show them |
 | `aichord spawn TOOL\|NAME[:TOOL] [--fresh] [-- ARGS]`, `aichord stop NAME [--drop] [--force]` | Start one more agent in a new tab of this team, or bring one back; stop one, or take it off the team |
 | `aichord status`, `aichord tail [-n N]` | Who is busy or idle, what's waiting, what the tab of an agent that looks stuck shows; the latest messages (for agents it prints once and stops) |
 | `aichord glossary [add TERM "meaning"]` | Project terms |
-| `aichord watch` | Antigravity only: run in the background; it ends with "New mail", waking you |
+| `aichord watch` | Antigravity and Grok only: run in the background; it ends with "New mail", waking you |
